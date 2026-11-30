@@ -22,6 +22,43 @@ export function dbReady(): boolean {
   return sql != null;
 }
 
+/**
+ * Memory-first cache layer. The Railway process is persistent, so module state
+ * survives across requests — and every Neon query resets the compute's 5-min
+ * scale-to-zero timer, making compute-hours the scarce resource. Reads are
+ * served from memory after the first load; durable user data writes through to
+ * Neon; ephemeral cache entries (lastGood) never touch Neon on writes.
+ * Assumes a single Railway replica (multi-replica would need shared invalidation).
+ */
+const kvMem = new Map<string, unknown>();
+const kvLoaded = new Set<string>();
+
+/** Read-through: memory first; Neon read at most once per key per process. */
+const kvGetCached = async (key: string): Promise<unknown | null> => {
+  if (kvLoaded.has(key)) return kvMem.get(key) ?? null;
+  let v: unknown | null;
+  try {
+    v = await kvGet(key);
+  } catch {
+    return null; // transient failure — not negatively cached, retried next time
+  }
+  kvLoaded.add(key);
+  if (v != null) kvMem.set(key, v);
+  return v;
+};
+
+/** Ephemeral write: memory only, Neon never woken. */
+const kvSetMem = (key: string, value: unknown): void => {
+  kvMem.set(key, value);
+  kvLoaded.add(key);
+};
+
+/** Durable write-through: memory + Neon (the write may wake the compute — reserved for rare user-driven data). */
+const kvSetDurable = async (key: string, value: unknown): Promise<void> => {
+  kvSetMem(key, value);
+  await kvSet(key, value);
+};
+
 export const LASTGOOD_PREFIX = "lastGood:";
 export const ALERT_STATE_KEY = "alert:state";
 
@@ -42,7 +79,7 @@ const kvSet = async (key: string, value: unknown): Promise<void> => {
 
 export async function getLastGood<T>(source: string): Promise<{ data: T; at: number } | null> {
   try {
-    const parsed = (await kvGet(`${LASTGOOD_PREFIX}${source}`)) as { data?: T; at?: number } | T | null;
+    const parsed = (await kvGetCached(`${LASTGOOD_PREFIX}${source}`)) as { data?: T; at?: number } | T | null;
     if (parsed == null) return null;
     if (typeof parsed === "object" && "data" in parsed) return parsed as { data: T; at: number };
     // legacy bare-data entries get at=0: usable as a failure fallback but never
@@ -55,18 +92,20 @@ export async function getLastGood<T>(source: string): Promise<{ data: T; at: num
 }
 
 export async function setLastGood(source: string, data: unknown): Promise<void> {
-  try {
-    await kvSet(`${LASTGOOD_PREFIX}${source}`, { data, at: Date.now() });
-  } catch {
-    // best effort
-  }
+  // Memory only: a lastGood older than the TTL is useless for freshness anyway,
+  // so persisting it would only burn compute-hours waking Neon on every refresh.
+  kvSetMem(`${LASTGOOD_PREFIX}${source}`, { data, at: Date.now() });
 }
 
+let pushSubsCache: string[] | null = null;
+
 export async function pushSubsAll(): Promise<string[]> {
+  if (pushSubsCache) return pushSubsCache;
   if (!sql) return [];
   try {
     const rows = await sql`select subscription::text as s from push_subscriptions`;
-    return rows.map(r => r.s).filter((s): s is string => typeof s === "string");
+    pushSubsCache = rows.map(r => r.s).filter((s): s is string => typeof s === "string");
+    return pushSubsCache;
   } catch {
     return [];
   }
@@ -90,6 +129,7 @@ export async function pushSubsAdd(json: string): Promise<void> {
       values (${endpoint}, ${json}::jsonb)
       on conflict (endpoint) do update set subscription = excluded.subscription
     `;
+    pushSubsCache = null;
   } catch {
     // best effort
   }
@@ -100,6 +140,7 @@ export async function pushSubsRemove(json: string): Promise<void> {
   if (!sql || !endpoint) return;
   try {
     await sql`delete from push_subscriptions where endpoint = ${endpoint}`;
+    pushSubsCache = null;
   } catch {
     // best effort
   }
@@ -107,13 +148,16 @@ export async function pushSubsRemove(json: string): Promise<void> {
 
 export async function getAlertState<T>(): Promise<T | null> {
   try {
-    return (await kvGet(ALERT_STATE_KEY)) as T | null;
+    return (await kvGetCached(ALERT_STATE_KEY)) as T | null;
   } catch {
     return null;
   }
 }
 
 export async function setAlertState(state: unknown): Promise<void> {
+  const unchanged = JSON.stringify(kvMem.get(ALERT_STATE_KEY) ?? null) === JSON.stringify(state);
+  kvSetMem(ALERT_STATE_KEY, state);
+  if (unchanged) return; // cron writes every run — only wake Neon when the state actually changes
   try {
     await kvSet(ALERT_STATE_KEY, state);
   } catch {
@@ -135,14 +179,18 @@ export interface TrackedInput {
 
 const txt = (v: string | null | undefined) => (v && v.trim() ? v.trim() : null);
 
+let trackedCache: TrackedPosition[] | null = null;
+
 export async function trackedList(): Promise<TrackedPosition[]> {
+  if (trackedCache) return trackedCache;
   if (!sql) return [];
   try {
     const rows = await sql`
       select id, kind, label, platform, wallet, tokens, asset, amount, apy, unit
       from tracked_positions order by id
     `;
-    return rows as unknown as TrackedPosition[];
+    trackedCache = rows as unknown as TrackedPosition[];
+    return trackedCache;
   } catch {
     return [];
   }
@@ -156,6 +204,7 @@ export async function trackedCreate(t: TrackedInput): Promise<number | null> {
             ${t.amount ?? null}, ${t.apy ?? null}, ${txt(t.unit)})
     returning id
   `;
+  trackedCache = null;
   return (rows[0] as { id?: number } | undefined)?.id ?? null;
 }
 
@@ -170,12 +219,14 @@ export async function trackedUpdate(id: number, t: TrackedInput): Promise<boolea
     where id = ${id}
     returning id
   `;
+  trackedCache = null;
   return rows.length > 0;
 }
 
 export async function trackedDelete(id: number): Promise<boolean> {
   if (!sql) return false;
   const rows = await sql`delete from tracked_positions where id = ${id} returning id`;
+  trackedCache = null;
   return rows.length > 0;
 }
 
@@ -183,12 +234,12 @@ const OFFCHAIN_KEY = "offchain_holdings";
 
 export async function offchainGet(): Promise<OffchainHoldings> {
   try {
-    return offchainFromStored(await kvGet(OFFCHAIN_KEY));
+    return offchainFromStored(await kvGetCached(OFFCHAIN_KEY));
   } catch {
     return offchainFromStored(null);
   }
 }
 
 export async function offchainSet(v: OffchainHoldings): Promise<void> {
-  await kvSet(OFFCHAIN_KEY, v);
+  await kvSetDurable(OFFCHAIN_KEY, v);
 }
