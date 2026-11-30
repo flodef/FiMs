@@ -2,6 +2,8 @@
 
 Mobile PWA replacing the Google Sheet "Strategy" dashboard. Bun + Vite + React 19 + TypeScript + TailwindCSS v3 (`tailwind.config.ts`). All icons from `@tabler/icons-react`. Serverless API routes live in `api/` (Vercel functions convention) and are adapted to plain node:http by `server.ts` for the Railway deployment (`railway.json`: `bun run build && bun run build:server` → `node server.mjs`, serves `dist/` + `/api/*`).
 
+**Neon compute-hours are the scarce resource** (scale-to-zero needs 5 min of silence, every query resets the timer). All persistence access goes through `src/lib/storage.ts`, which is memory-first: `lastGood` is memory-only, `tracked_positions`/`offchain`/`push_subscriptions`/`alert:state` are read-through cached with invalidation on writes — a fully cached `/api/dashboard` or `/api/cron` run performs **zero** Neon queries. Only rare durable user writes (position/offchain edits, push subscribe) and once-per-process cold reads hit the DB. Assumes a single Railway replica — multi-replica would break invalidation. Cron cadence: cron-job.org day job every 10 min (7h–22h Europe/Paris) + night job every 30 min (23h–6h).
+
 **Node version matters: run `server.mjs` on Node 24 (`engines`/`/.nvmrc` pin it) — Node 26's undici hangs outbound fetches in long-running processes.** Neon queries go through a dedicated undici `Agent` with keep-alive disabled (`src/lib/storage.ts`) so idle-killed pooled sockets can't hang requests.
 
 ## Commands
