@@ -97,6 +97,18 @@ export async function setLastGood(source: string, data: unknown): Promise<void> 
   kvSetMem(`${LASTGOOD_PREFIX}${source}`, { data, at: Date.now() });
 }
 
+/**
+ * Drop every cached lastGood entry — called after wallet transactions execute
+ * (rebalance / top-up / restore) so the next dashboard read refetches live
+ * positions instead of serving the pre-execution snapshot for the rest of the
+ * TTL window. Memory only — Neon is never involved.
+ */
+export function invalidateLastGood(): void {
+  for (const key of [...kvMem.keys()]) {
+    if (key.startsWith(LASTGOOD_PREFIX)) kvMem.delete(key);
+  }
+}
+
 let pushSubsCache: string[] | null = null;
 
 export async function pushSubsAll(): Promise<string[]> {

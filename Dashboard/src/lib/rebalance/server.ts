@@ -1,4 +1,5 @@
 import { DANGER_RATIO, type SpendCard, WALLET } from "../config.js";
+import { invalidateLastGood } from "../storage.js";
 import {
   buildEarnDepositTx,
   buildEarnWithdrawTx,
@@ -476,10 +477,20 @@ function validatedSignedTx(txB64: unknown): string {
 }
 
 export async function sendAction(txB64: unknown): Promise<TxOutcome> {
-  return sendTxAndConfirm(validatedSignedTx(txB64));
+  try {
+    return await sendTxAndConfirm(validatedSignedTx(txB64));
+  } finally {
+    // Any executed stage changes on-chain positions — the dashboard cache must
+    // not keep serving the pre-run snapshot for the rest of its TTL.
+    invalidateLastGood();
+  }
 }
 
 /** Re-check a previously sent signed tx (rebroadcast + poll, no initial send). */
 export async function statusAction(txB64: unknown): Promise<TxOutcome> {
-  return statusTxAndConfirm(validatedSignedTx(txB64));
+  try {
+    return await statusTxAndConfirm(validatedSignedTx(txB64));
+  } finally {
+    invalidateLastGood();
+  }
 }
