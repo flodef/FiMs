@@ -472,41 +472,6 @@ export async function buildSpendTransferTx(amountUsdt: number, card: SpendCard =
 }
 
 /** SPL balance of `mint` held by an arbitrary owner (parsed token accounts). */
-async function tokenBalanceOf(connection: Connection, owner: PublicKey, mint: string): Promise<number> {
-  const res = await connection.getParsedTokenAccountsByOwner(owner, { mint: new PublicKey(mint) });
-  let total = 0;
-  for (const { account } of res.value) {
-    const amt = (account.data as any)?.parsed?.info?.tokenAmount?.uiAmount;
-    if (Number.isFinite(amt)) total += Number(amt);
-  }
-  return total;
-}
-
-/**
- * Deposits in transit to each card, in USD. Neither card balance is readable
- * on-chain: both providers sweep the deposit address into their omnibus within
- * a few days and the card float lives in their internal accounting. What IS
- * visible is what has not been swept yet — the USDT+USDC still sitting at the
- * deposit address. Null when the read fails entirely.
- */
-export async function fetchCardBalances(): Promise<{ jupiter: number | null; nexo: number | null }> {
-  const connection = rpc();
-  const inTransit = async (address: string): Promise<number | null> => {
-    const owner = new PublicKey(address);
-    const [usdt, usdc] = await Promise.all([
-      tokenBalanceOf(connection, owner, USDT_MINT).catch(() => null),
-      tokenBalanceOf(connection, owner, USDC_MINT).catch(() => null),
-    ]);
-    if (usdt == null && usdc == null) return null;
-    return (usdt ?? 0) + (usdc ?? 0);
-  };
-  const [jupiter, nexo] = await Promise.all([
-    inTransit(SPEND_CARDS.jupiter.address),
-    inTransit(SPEND_CARDS.nexo.address),
-  ]);
-  return { jupiter, nexo };
-}
-
 // ---------- Jupiter swap ----------
 
 export interface SwapQuote {

@@ -58,17 +58,12 @@ function Inner({
   const [amount, setAmount] = useState("");
   const [source, setSource] = useState<TopupSource>("kamino");
   const [card, setCard] = useState<SpendCard>("jupiter");
-  const [cardBalances, setCardBalances] = useState<{ jupiter: number | null; nexo: number | null } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     inputRef.current?.focus();
-    api({ action: "card-balances" })
-      .then(setCardBalances)
-      .catch(() => {});
   }, []);
 
-  const transit = cardBalances?.[card] ?? null;
   const eur = amount === "" ? NaN : Number(amount);
   const usdt = Number.isFinite(eur) && eurToUsd > 0 ? eur * eurToUsd : NaN;
   const usdtRef = useRef(usdt);
@@ -173,11 +168,6 @@ function Inner({
             </button>
           ))}
         </div>
-        {transit != null && transit > 0.005 && (
-          <p className="mt-1 text-[11px] text-muted">
-            In transit to {SPEND_CARDS[card].label} ≈ ${transit.toFixed(2)} — not yet credited to the card
-          </p>
-        )}
         {Number.isFinite(usdt) && usdt >= 1 && usdt > 10_000 && (
           <p className="mt-1 text-[11px] text-danger">Max 10,000 USDT per top-up</p>
         )}
