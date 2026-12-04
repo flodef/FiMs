@@ -90,6 +90,13 @@ function Inner({
     return Number.isFinite(n) && n > maxAmount ? maxAmount.toFixed(2) : v;
   };
   const inputRef = useRef<HTMLInputElement>(null);
+  // quick-fill fractions of the restorable amount (diff, capped) — max is the cap-clamped diff
+  const restorable = Math.min(Math.max(0, Math.abs(diff)), maxAmount ?? Infinity);
+  const setFraction = (f: number) => {
+    const v = f >= 1 ? restorable : Math.floor(restorable * f * 100) / 100;
+    setAmount(v > 0 ? sanitize(v.toFixed(2)) : "");
+    inputRef.current?.focus();
+  };
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -106,6 +113,7 @@ function Inner({
 
   const r = useStageRunner({
     lsKey: LS_KEY,
+    runCtx: `${target}:${source}:${direction}`,
     fetchPlan: async () => {
       const a = amountRef.current;
       if (!Number.isFinite(a) || a <= 0) return null;
@@ -175,6 +183,27 @@ function Inner({
               </button>
             )}
           </div>
+          {restorable > 0 && (
+            <div className="flex rounded-lg border border-line p-0.5" role="group" aria-label="Quick amount">
+              {(
+                [
+                  ["¼", 0.25],
+                  ["⅓", 1 / 3],
+                  ["½", 0.5],
+                  ["Max", 1],
+                ] as const
+              ).map(([lbl, f]) => (
+                <button
+                  key={lbl}
+                  type="button"
+                  onClick={() => setFraction(f)}
+                  className="rounded-md px-2 py-1.5 text-xs font-medium text-muted hover:bg-card2 hover:text-ink"
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+          )}
           {fixedSource ? (
             <span className="rounded-lg bg-card2 px-3 py-2 text-xs font-medium text-muted">
               {SOURCE_LABEL[direction][fixedSource]}

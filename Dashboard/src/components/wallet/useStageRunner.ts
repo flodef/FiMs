@@ -54,15 +54,20 @@ export function useStageRunner(opts: {
   fetchPlan: () => Promise<RebalancePlan | null>;
   /** total network fees paid by the run (lamports), or null if unknown */
   onDone: (totalLamports: number | null) => void;
+  /** flow identity — a persisted run saved under a different ctx is stale
+   *  (e.g. restore for another target/direction) and discarded instead of resumed */
+  runCtx?: string;
 }) {
   const { connected, connecting, publicKey, signTransaction } = useWallet();
   const fetchRef = useRef(opts.fetchPlan);
   const doneRef = useRef(opts.onDone);
   const lsKeyRef = useRef(opts.lsKey);
+  const ctxRef = useRef(opts.runCtx);
   useEffect(() => {
     fetchRef.current = opts.fetchPlan;
     doneRef.current = opts.onDone;
     lsKeyRef.current = opts.lsKey;
+    ctxRef.current = opts.runCtx;
   });
 
   const [plan, setPlan] = useState<RebalancePlan | null>(null);
@@ -123,7 +128,11 @@ export function useStageRunner(opts: {
             saved?.plan?.stages?.length > 0 &&
             Array.isArray(saved.states) &&
             saved.states.some(s => s.status !== "confirmed");
-          if (unfinished) {
+          // a run belonging to another flow (different target/direction/source, or
+          // saved before ctx tracking existed) must not be resumed — its stages
+          // don't match the current intent even though the amounts may look close
+          const mismatched = ctxRef.current != null && saved?.ctx !== ctxRef.current;
+          if (unfinished && !mismatched) {
             setPlan(saved.plan);
             // confirmed stages stay confirmed; everything else retries fresh —
             // but keep pendingTx so Resume can check whether it already landed
@@ -177,7 +186,7 @@ export function useStageRunner(opts: {
       try {
         localStorage.setItem(
           lsKeyRef.current,
-          JSON.stringify({ plan, states, startedAt: runStart } satisfies SavedRun),
+          JSON.stringify({ plan, states, startedAt: runStart, ctx: ctxRef.current } satisfies SavedRun),
         );
       } catch {
         /* storage full/blocked — run continues in memory */

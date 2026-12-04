@@ -41,6 +41,9 @@ export interface SavedRun {
   plan: RebalancePlan;
   states: StageState[];
   startedAt: number;
+  /** flow identity the run belongs to (e.g. restore target/source/direction) —
+   *  a saved run whose ctx doesn't match the current one is stale and discarded */
+  ctx?: string;
 }
 
 /** a built tx waiting for an explicit wallet-signature tap */
