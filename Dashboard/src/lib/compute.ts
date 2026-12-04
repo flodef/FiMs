@@ -1,6 +1,7 @@
 import { DEFAULT_OFFCHAIN } from "./offchain.js";
 import { WALLET_ROWS } from "./config.js";
 import {
+  ALERT_LTV_BUFFER,
   DANGER_RATIO,
   JUP_STAKED,
   LTV_TARGETS,
@@ -731,4 +732,20 @@ export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
       changeDay,
     },
   };
+}
+
+/**
+ * Hysteresis on warn alerts: danger passes through unchanged; warn only ENTERs above
+ * target+ALERT_LTV_BUFFER but only EXITs back at/below target. Kills notification flapping
+ * when LTV oscillates around the target right after a rebalance-to-target.
+ */
+export function alertLevelWithHysteresis(
+  c: Pick<CollateralAlert, "level" | "ltv" | "target">,
+  prevLevel: AlertLevel,
+): AlertLevel {
+  if (c.level === "danger") return "danger";
+  if (c.target == null || c.target <= 0) return "ok";
+  if (c.ltv > c.target + ALERT_LTV_BUFFER) return "warn";
+  if (c.ltv > c.target && prevLevel !== "ok") return "warn";
+  return "ok";
 }

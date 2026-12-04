@@ -51,6 +51,9 @@ export const JUP_STAKE_PROGRAM = "voTpe3tHQ7AjQHMapgSue2HJFAh2cGsdokqN3XqmVSj";
 
 export const LTV_TARGETS: Record<string, number> = { EURC: 0, JLP: 0.82, JupSOL: 0.7 };
 export const DANGER_RATIO = 0.95;
+/** Hysteresis buffer on warn alerts: an LTV warn notification only fires above target+buffer,
+ *  and only clears back below target — rebalancing exactly at target no longer re-alerts on noise. */
+export const ALERT_LTV_BUFFER = 0.01;
 
 export const JUP_STAKED = 17876.704897;
 export const MULTIPLY_G7 = 2172184.69 / 2000286.9583778;

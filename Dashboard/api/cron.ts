@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { computeDashboard, type AlertLevel } from "../src/lib/compute.js";
+import { alertLevelWithHysteresis, computeDashboard, type AlertLevel } from "../src/lib/compute.js";
 import { fetchInputs } from "../src/lib/server.js";
 import { getAlertState, setAlertState } from "../src/lib/storage.js";
 import { sendJson, sendMail, sendPush, type PushResult, type VercelRequest, type VercelResponse } from "./_lib.js";
@@ -57,12 +57,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   const extraMeta = new Map((inputs.extraPositions ?? []).map(e => [`${e.id}:${e.token}`, e]));
 
+  const effectiveLevels = new Map<string, AlertLevel>();
   for (const c of result.collaterals) {
     const key = `${c.id ?? "base"}:${c.token}`;
     const p = prev[key] ?? { level: "ok" as AlertLevel, lastSentAt: 0 };
+    const level = alertLevelWithHysteresis(c, p.level);
+    effectiveLevels.set(key, level);
     let triggered: "danger" | "warn" | null = null;
-    if (c.level === "danger" && (p.level !== "danger" || now - p.lastSentAt >= DANGER_RESEND_MS)) triggered = "danger";
-    else if (c.level === "warn" && p.level === "ok") triggered = "warn";
+    if (level === "danger" && (p.level !== "danger" || now - p.lastSentAt >= DANGER_RESEND_MS)) triggered = "danger";
+    else if (level === "warn" && p.level === "ok") triggered = "warn";
 
     if (triggered) {
       const liq = c.liqThreshold != null ? pct(c.liqThreshold) : "?";
@@ -75,9 +78,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const alertLine = `${triggered === "danger" ? "Loan is Under Water !" : "LTV above target"} — ${body}`;
       lines.push(alertLine);
       if (triggered === "danger") dangerLines.push(alertLine);
-      next[key] = { level: c.level, lastSentAt: now };
+      next[key] = { level, lastSentAt: now };
     } else {
-      next[key] = { level: c.level, lastSentAt: p.lastSentAt };
+      next[key] = { level, lastSentAt: p.lastSentAt };
     }
   }
 
@@ -89,7 +92,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   const wasAlerting = Object.values(prev).some(e => e.level !== "ok");
-  const allOk = result.collaterals.every(c => c.level === "ok");
+  const allOk = result.collaterals.every(c => (effectiveLevels.get(`${c.id ?? "base"}:${c.token}`) ?? "ok") === "ok");
   if (wasAlerting && allOk) {
     const r = await sendPush("FiMs Loans — back to OK", "All LTV back within targets.");
     pushes.push({ title: "FiMs Loans — back to OK", body: "All LTV back within targets.", ...r });
