@@ -59,6 +59,10 @@ const kvSetDurable = async (key: string, value: unknown): Promise<void> => {
   await kvSet(key, value);
 };
 
+/** Generic durable KV access — reserved for rare caches the user explicitly wants persisted. */
+export const kvRead = kvGetCached;
+export const kvWriteDurable = kvSetDurable;
+
 export const LASTGOOD_PREFIX = "lastGood:";
 export const ALERT_STATE_KEY = "alert:state";
 

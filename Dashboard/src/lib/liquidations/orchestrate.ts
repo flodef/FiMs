@@ -10,6 +10,7 @@ import {
   type TickLiquidation,
 } from "./engine.js";
 import { scanOperates, scanTickLiquidations } from "./scan.js";
+import { kvRead, kvWriteDurable } from "../storage.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -175,11 +176,26 @@ export async function runFullScan(wallet: string, heliusUrl: string): Promise<Li
 // ---------------------------------------------------------------------------
 
 const STALE_AFTER_S = 12 * 3600;
+const KV_KEY = "liquidations:scan:v1";
 let cached: LiquidationsResult | null = null;
 let scanning = false;
 let lastError: string | null = null;
+let coldLoaded = false;
+
+/** Cold-start hydration: a finished scan survives restarts/deploys — no rescan storm. */
+async function hydrate(): Promise<void> {
+  if (coldLoaded) return;
+  coldLoaded = true;
+  try {
+    const v = (await kvRead(KV_KEY)) as LiquidationsResult | null;
+    if (v?.positions && !cached) cached = v;
+  } catch {
+    /* memory-only fallback */
+  }
+}
 
 export function liquidationsCache(): { result: LiquidationsResult | null; scanning: boolean; error: string | null } {
+  void hydrate();
   return { result: cached, scanning, error: lastError };
 }
 
@@ -190,6 +206,9 @@ export async function refreshLiquidations(wallet: string, heliusUrl: string, for
   try {
     cached = await runFullScan(wallet, heliusUrl);
     lastError = null;
+    // one durable write per scan (≤4/day) — user-requested persistence so restarts
+    // never rescan history; vastly cheaper than re-running minutes of RPC.
+    kvWriteDurable(KV_KEY, cached).catch(() => {});
   } catch (e) {
     lastError = e instanceof Error ? e.message : String(e);
   } finally {
