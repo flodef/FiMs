@@ -223,6 +223,7 @@ export function Positions({
   onChanged,
   onEdit,
   onRestore,
+  onMigrate,
 }: {
   r: DashboardResult;
   positions: Row[];
@@ -231,6 +232,7 @@ export function Positions({
   onChanged: () => void;
   onEdit: (entry: ExtraComputation) => void;
   onRestore?: (target: RestoreTarget) => void;
+  onMigrate?: () => void;
 }) {
   const [confirm, setConfirm] = useState<{ id: number; title: string; summary: string } | null>(null);
 
@@ -335,7 +337,24 @@ export function Positions({
 
       {(borrowBase.length > 0 || borrowEntries.length > 0) && (
         <Card>
-          <CardTitle right={<LiquidationsInfo />}>Jupiter Borrow</CardTitle>
+          <CardTitle
+            right={
+              <span className="flex items-center gap-1">
+                {onMigrate && (
+                  <button
+                    onClick={onMigrate}
+                    className="rounded-md border border-line px-2 py-0.5 text-[10px] font-medium text-muted hover:bg-card2 hover:text-accent"
+                    title="Migrer les positions vers les vaults USDC (taux plus bas)"
+                  >
+                    USDT→USDC
+                  </button>
+                )}
+                <LiquidationsInfo />
+              </span>
+            }
+          >
+            Jupiter Borrow
+          </CardTitle>
           <div className="-mx-1 divide-y divide-line/60">
             {baseBundles.bundles.map(b => (
               <BundleView key={b.col.token} b={b} alert={alertFor(b.col.token, undefined)} />

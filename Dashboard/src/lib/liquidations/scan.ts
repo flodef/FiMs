@@ -8,7 +8,6 @@ import BN from "bn.js";
 import bs58 from "bs58";
 import {
   groupByPosition,
-  LIQUIDATE_IX_DISC,
   OPERATE_IX_DISC,
   parseLiquidateEvents,
   parseOperateEvents,
@@ -69,7 +68,12 @@ export interface SigInfo {
 }
 
 /** All signatures for an account, newest first, down to `cutoffTime` (unix seconds). */
-export async function scanSignatures(addr: string, cutoffTime: number, url: string): Promise<SigInfo[]> {
+export async function scanSignatures(
+  addr: string,
+  cutoffTime: number,
+  url: string,
+  untilSig?: string,
+): Promise<SigInfo[]> {
   const out: SigInfo[] = [];
   let before: string | undefined;
   for (let page = 0; page < 15; page++) {
@@ -79,7 +83,15 @@ export async function scanSignatures(addr: string, cutoffTime: number, url: stri
       url,
     );
     if (!sigs?.length) break;
-    out.push(...sigs.filter((s) => s.blockTime >= cutoffTime));
+    let hitWatermark = false;
+    for (const s of sigs) {
+      if (untilSig && s.signature === untilSig) {
+        hitWatermark = true;
+        break;
+      }
+      if (s.blockTime >= cutoffTime) out.push(s);
+    }
+    if (hitWatermark) break;
     const oldest = sigs[sigs.length - 1];
     if (oldest.blockTime < cutoffTime) break;
     before = oldest.signature;
@@ -104,6 +116,7 @@ export function vaultStatePda(vaultId: number): string {
 interface TxMeta {
   blockTime: number;
   meta?: {
+    err?: unknown;
     logMessages?: string[];
     loadedAddresses?: { writable?: string[]; readonly?: string[] };
     preTokenBalances?: { accountIndex: number; mint: string; uiTokenAmount: { amount: string } }[];
@@ -156,9 +169,39 @@ export function tokenFlows(tx: TxMeta): Map<string, { pos: number; neg: number }
   return flows;
 }
 
+/** Resolve tick numbers for operate entries from their finalPositionTick accounts
+ *  (tick id is an i32 LE at offset 10 of the 40-byte tick account). */
+export async function resolveTicks(ops: PositionOp[], url: string): Promise<PositionOp[]> {
+  const addrs = [...new Set(ops.filter((o) => o.tick == null && o.finalTickAddr).map((o) => o.finalTickAddr))] as string[];
+  if (!addrs.length) return ops;
+  const tickOf = new Map<string, number>();
+  const chunks: string[][] = [];
+  for (let start = 0; start < addrs.length; start += 10) chunks.push(addrs.slice(start, start + 10));
+  await pooled(chunks, 3, async (chunk) => {
+    const results = await rpcBatch(chunk.map((a) => ["getAccountInfo", [a, { encoding: "base64" }]]), url);
+    for (let i = 0; i < results.length; i++) {
+      const acc = (results[i]?.result as { value?: { data?: [string, string] } })?.value;
+      if (!acc?.data?.[0]) continue;
+      tickOf.set(chunk[i], Buffer.from(acc.data[0], "base64").readInt32LE(10));
+    }
+  });
+  for (const addr of addrs.filter((a) => !tickOf.has(a))) {
+    const results = await rpcBatch([["getAccountInfo", [addr, { encoding: "base64" }]]], url);
+    const acc = (results[0]?.result as { value?: { data?: [string, string] } })?.value;
+    if (acc?.data?.[0]) tickOf.set(addr, Buffer.from(acc.data[0], "base64").readInt32LE(10));
+    await sleep(300);
+  }
+  return ops.map((o) => (o.tick == null && o.finalTickAddr && tickOf.has(o.finalTickAddr) ? { ...o, tick: tickOf.get(o.finalTickAddr) as number } : o));
+}
+
 /** Scan the wallet for operate events since `cutoffTime`. */
-export async function scanOperates(wallet: string, cutoffTime: number, url: string): Promise<PositionOp[]> {
-  const sigs = await scanSignatures(wallet, cutoffTime, url);
+export async function scanOperates(
+  wallet: string,
+  cutoffTime: number,
+  url: string,
+  untilSig?: string,
+): Promise<PositionOp[]> {
+  const sigs = await scanSignatures(wallet, cutoffTime, url, untilSig);
   const vaultByState = new Map<string, number>();
   for (let v = 0; v < 130; v++) vaultByState.set(vaultStatePda(v), v);
   const operates: (Omit<PositionOp, "tick"> & { finalTickAddr?: string })[] = [];
@@ -200,7 +243,7 @@ export async function scanOperates(wallet: string, cutoffTime: number, url: stri
   let missing: SigInfo[] = [];
   await pooled(chunks, 3, async (chunk) => {
     const results = await rpcBatch(
-      chunk.map((s) => ["getTransaction", [s.signature, { encoding: "json", maxSupportedTransactionVersion: 0 }]]),
+      chunk.map((s) => ["getTransaction", [s.signature, { encoding: "json", maxSupportedTransactionVersion: 1 }]]),
       url,
     );
     missing.push(...processTxs(chunk, results));
@@ -211,7 +254,7 @@ export async function scanOperates(wallet: string, cutoffTime: number, url: stri
     for (let start = 0; start < retry.length; start += 5) {
       const chunk = retry.slice(start, start + 5);
       const results = await rpcBatch(
-        chunk.map((s) => ["getTransaction", [s.signature, { encoding: "json", maxSupportedTransactionVersion: 0 }]]),
+        chunk.map((s) => ["getTransaction", [s.signature, { encoding: "json", maxSupportedTransactionVersion: 1 }]]),
         url,
       );
       missing.push(...processTxs(chunk, results));
@@ -234,50 +277,120 @@ export async function scanOperates(wallet: string, cutoffTime: number, url: stri
   return operates.map((o) => ({ ...o, tick: o.finalTickAddr ? (tickOf.get(o.finalTickAddr) ?? null) : null }));
 }
 
+interface EnhancedTx {
+  signature: string;
+  timestamp: number;
+  type?: string;
+  transactionError?: unknown;
+  instructions?: { programId?: string; data?: string }[];
+}
+
+/**
+ * Helius Enhanced Transactions API — unlike `getSignaturesForAddress` it indexes
+ * EVERY involved account (including ALT-loaded ones), which is exactly where
+ * winning liquidation txs reference tick accounts. The RPC-only scan only ever
+ * saw failed liquidator spam.
+ */
+export async function scanEnhancedTxs(
+  addr: string,
+  apiKey: string,
+  maxPages = 4,
+): Promise<EnhancedTx[]> {
+  const out: EnhancedTx[] = [];
+  let before: string | undefined;
+  const seen = new Set<string>();
+  for (let page = 0; page < maxPages; page++) {
+    const url = `https://api.helius.xyz/v0/addresses/${addr}/transactions?api-key=${apiKey}&limit=100${before ? `&before=${before}` : ""}`;
+    let batch: EnhancedTx[] | null = null;
+    for (let a = 0; a < 4 && !batch; a++) {
+      if (a) await sleep(1200 * a);
+      try {
+        const res = await fetch(url);
+        const parsed = JSON.parse(await res.text());
+        if (Array.isArray(parsed)) batch = parsed as EnhancedTx[];
+      } catch {
+        /* retry */
+      }
+    }
+    if (!batch?.length) break;
+    for (const t of batch) {
+      if (!seen.has(t.signature)) {
+        seen.add(t.signature);
+        out.push(t);
+      }
+    }
+    if (batch.length < 100) break;
+    before = batch[batch.length - 1].signature;
+    await sleep(200);
+  }
+  return out;
+}
+
 /** Scan tick accounts for liquidation transactions; weight each by repaid debt (token flow). */
 export async function scanTickLiquidations(
   tickAddrs: { addr: string; tick: number; vaultId: number }[],
   debtMint: string,
   colMint: string,
   url: string,
-): Promise<TickLiquidation[]> {
-  // gather sigs per tick
-  const sigTicks = new Map<string, { tick: number; vaultId: number; addr: string }[]>();
-  await pooled(tickAddrs, 5, async (t) => {
-    const sigs = await rpc1<SigInfo[]>("getSignaturesForAddress", [t.addr, { limit: 100 }], url);
-    for (const s of sigs ?? []) {
-      const lst = sigTicks.get(s.signature) ?? [];
-      if (!lst.some((x) => x.addr === t.addr)) lst.push({ tick: t.tick, vaultId: t.vaultId, addr: t.addr });
-      sigTicks.set(s.signature, lst);
+  tickWatermarks?: Record<string, string>,
+): Promise<{ liquidations: TickLiquidation[]; newestSigs: Record<string, string> }> {
+  const apiKey = new URL(url).searchParams.get("api-key") ?? "";
+  // Phase 1 — discover candidate liquidation txs via the enhanced API.
+  // Watermarks are second-precision timestamps here (enhanced paging is
+  // signature-based, so we filter client-side — cheap: ticks are quiet).
+  const candidates = new Map<string, { time: number; ticks: { tick: number; vaultId: number; addr: string }[] }>();
+  const newestSigs: Record<string, string> = {};
+  await pooled(tickAddrs, 4, async (t) => {
+    const txs = await scanEnhancedTxs(t.addr, apiKey);
+    if (txs.length) newestSigs[t.addr] = txs[0].signature;
+    const wmSig = tickWatermarks?.[t.addr];
+    // find the watermark tx position — everything newer counts
+    const wmIdx = wmSig ? txs.findIndex(x => x.signature === wmSig) : -1;
+    const fresh = wmIdx === -1 ? txs : txs.slice(0, wmIdx);
+    for (const tx of fresh) {
+      if (tx.transactionError != null) continue; // failed = liquidator spam
+      // Exclude plain operates (other users landing in the same tick) — everything
+      // else is a candidate; confirmation happens on the RPC copy via events.
+      const isOperate = (tx.instructions ?? []).some(ix => {
+        if (ix.programId !== VAULTS_PROGRAM || !ix.data) return false;
+        try {
+          return Buffer.from(bs58.decode(ix.data)).subarray(0, 8).equals(OPERATE_IX_DISC);
+        } catch {
+          return false;
+        }
+      });
+      if (isOperate) continue;
+      const e = candidates.get(tx.signature) ?? { time: tx.timestamp, ticks: [] };
+      if (!e.ticks.some(x => x.addr === t.addr)) e.ticks.push({ tick: t.tick, vaultId: t.vaultId, addr: t.addr });
+      candidates.set(tx.signature, e);
     }
   });
-  const sigList = [...sigTicks.keys()];
+
+  // Phase 2 — exact flow extraction for the (rare) winning txs via RPC
+  const sigList = [...candidates.keys()];
   const out: TickLiquidation[] = [];
-  const liqChunks: string[][] = [];
-  for (let start = 0; start < sigList.length; start += 10) liqChunks.push(sigList.slice(start, start + 10));
-  await pooled(liqChunks, 4, async (chunk) => {
-    const results = await rpcBatch(
-      chunk.map((s) => ["getTransaction", [s, { encoding: "json", maxSupportedTransactionVersion: 0 }]]),
-      url,
-    );
+  const processWinner = (chunk: string[], results: RpcResponse[]): string[] => {
+    const missing: string[] = [];
     for (let i = 0; i < results.length; i++) {
       const tx = results[i]?.result as TxMeta | undefined;
-      if (!tx) continue;
-      const { keys, all } = txAccounts(tx);
-      if (!tx.transaction.message.instructions.some((ix) => isIx(ix, keys, all, LIQUIDATE_IX_DISC))) continue;
-      const evs = parseLiquidateEvents(tx.meta?.logMessages ?? []);
-      const info = evs.find((e) => e.type === "liquidateInfo");
+      if (!tx) {
+        missing.push(chunk[i]);
+        continue;
+      }
+      if (tx.meta?.err != null) continue;
       const flows = tokenFlows(tx);
       const repaid = flows.get(debtMint)?.pos ?? 0;
       const colOut = -(flows.get(colMint)?.neg ?? 0);
-      const hits = sigTicks.get(chunk[i]) ?? [];
-      // one entry per vault hit
+      const hits = candidates.get(chunk[i])?.ticks ?? [];
       const byVault = new Map<number, number[]>();
       for (const h of hits) {
         const lst = byVault.get(h.vaultId) ?? [];
         if (!lst.includes(h.tick)) lst.push(h.tick);
         byVault.set(h.vaultId, lst);
       }
+      const evs = parseLiquidateEvents(tx.meta?.logMessages ?? []);
+      if (!evs.some(e => e.type === "liquidate" || e.type === "liquidateInfo")) continue; // not an actual liquidation
+      const info = evs.find(e => e.type === "liquidateInfo");
       for (const [vaultId, hitTicks] of byVault) {
         out.push({
           sig: chunk[i],
@@ -291,8 +404,33 @@ export async function scanTickLiquidations(
         });
       }
     }
+    return missing;
+  };
+  const chunks: string[][] = [];
+  for (let start = 0; start < sigList.length; start += 10) chunks.push(sigList.slice(start, start + 10));
+  let missing: string[] = [];
+  await pooled(chunks, 3, async (chunk) => {
+    const results = await rpcBatch(
+      chunk.map((s) => ["getTransaction", [s, { encoding: "json", maxSupportedTransactionVersion: 1 }]]),
+      url,
+    );
+    missing.push(...processWinner(chunk, results));
   });
-  return out.sort((a, b) => a.time - b.time);
+  for (let round = 0; round < 3 && missing.length; round++) {
+    const retry = missing;
+    missing = [];
+    for (let start = 0; start < retry.length; start += 4) {
+      const chunk = retry.slice(start, start + 4);
+      const results = await rpcBatch(
+        chunk.map((s) => ["getTransaction", [s, { encoding: "json", maxSupportedTransactionVersion: 1 }]]),
+        url,
+      );
+      missing.push(...processWinner(chunk, results));
+      await sleep(400);
+    }
+  }
+  out.sort((a, b) => a.time - b.time);
+  return { liquidations: out, newestSigs };
 }
 
 export { groupByPosition };

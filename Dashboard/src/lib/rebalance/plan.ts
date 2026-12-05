@@ -38,7 +38,7 @@ export interface LendOp {
   deltaUsdt: number;
 }
 
-export type StagePurpose = "rebalance" | "topup" | "restore";
+export type StagePurpose = "rebalance" | "topup" | "restore" | "migrate";
 
 // ---------- restore (FiMs Diff → target token) ----------
 
@@ -54,6 +54,7 @@ export const RESTORE_TOKENS = {
   jupsol: { mint: "jupSoLaHXQiZZTSfEWMTRRgpnyFm8f6sZdosWBjx93v", decimals: 9, symbol: "JupSOL" },
   eurc: { mint: "HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr", decimals: 6, symbol: "EURC" },
   usdt: { mint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", decimals: 6, symbol: "USDT" },
+  usdc: { mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", decimals: 6, symbol: "USDC" },
 } as const;
 export type RestoreToken = keyof typeof RESTORE_TOKENS;
 
@@ -124,6 +125,28 @@ export type PlanStage =
       amountUsdg: number;
       /** display only — quoted USDG from the swap */
       estUsdg?: number;
+      purpose?: StagePurpose;
+    }
+  | {
+      type: "migrate-close";
+      key: RebalanceKey;
+      /** old USDT-debt vault (50 JLP / 52 JupSOL) */
+      vaultId: number;
+      positionId: number;
+      /** display-only estimates — repaid debt (USDT) and withdrawn collateral units */
+      estRepaidUsdt?: number;
+      estCol?: number;
+      purpose?: StagePurpose;
+    }
+  | {
+      type: "migrate-open";
+      key: RebalanceKey;
+      /** new USDC-debt vault (8 JLP / 13 JupSOL) */
+      vaultId: number;
+      /** 0 = create the position (vault 13); reuse the existing empty one when set (vault 8) */
+      positionId: number;
+      /** planned USDC borrow, USD units — matches the repaid USDT debt */
+      borrowUsdc: number;
       purpose?: StagePurpose;
     }
   | {
@@ -713,4 +736,101 @@ export function explainSimFailure(err: unknown, logsTail: string[], slippageBps?
     return "Not enough balance in the wallet for this step — nothing was sent. Tap Resume to rebuild it with current balances.";
   }
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// Migration USDT → USDC vaults
+// ---------------------------------------------------------------------------
+
+/** Vault migration map: USDT-debt vault → USDC-debt vault (same risk params, lower rate). */
+export const MIGRATION_VAULTS: Record<RebalanceKey, { fromVault: number; toVault: number }> = {
+  JLP: { fromVault: 50, toVault: 8 },
+  JupSOL: { fromVault: 52, toVault: 13 },
+};
+
+export interface MigrationVaultInput {
+  key: RebalanceKey;
+  /** old-vault position */
+  vaultId: number;
+  positionId: number;
+  supplyRaw: number;
+  supplyDecimals: number;
+  supplyPriceUsd: number;
+  /** current debt in USD (USDT) */
+  debtUsd: number;
+  /** existing empty position id in the target vault, if any (0 = create) */
+  targetPositionId: number;
+}
+
+/**
+ * Seed-funded migration plan: the Kamino USDG seed covers the full USDT debt,
+ * so collateral moves vault-to-vault without any leverage cycle:
+ *
+ *   withdraw seed → swap to USDT → repay+withdraw both old vaults (max modes)
+ *   → deposit+borrow in the USDC vaults → swap USDC back to USDG → redeposit.
+ *
+ * The borrow amounts match the repaid debt in USD, preserving leverage exactly.
+ * Mid-flight failures are safe: collateral sits in the wallet with zero debt.
+ */
+export function buildMigrationPlan(
+  vaults: MigrationVaultInput[],
+  kaminoUsdg: number,
+): RebalancePlan {
+  const plan: RebalancePlan = { positions: [], stages: [], kaminoUsdg, error: null };
+  const fail = (msg: string) => {
+    plan.error = msg;
+    return plan;
+  };
+  const active = vaults.filter(v => v.debtUsd > 1 || v.supplyRaw > 0);
+  if (!active.length) return fail("Aucune position USDT à migrer");
+  const totalDebt = active.reduce((s, v) => s + v.debtUsd, 0);
+  if (!(totalDebt > 1)) return fail("Dette USDT quasi nulle — rien à migrer");
+  // seed must cover the debt plus a small interest/slippage buffer
+  const need = totalDebt * 1.005;
+  if (!Number.isFinite(kaminoUsdg) || kaminoUsdg < need) {
+    return fail(
+      `Seed Kamino insuffisant : ~${need.toFixed(0)} USDG requis, ${(kaminoUsdg || 0).toFixed(0)} disponibles`,
+    );
+  }
+  for (const v of active) {
+    const map = MIGRATION_VAULTS[v.key];
+    if (!map || v.vaultId !== map.fromVault) return fail(`Vault inattendu pour ${v.key} : ${v.vaultId}`);
+  }
+
+  plan.stages.push({
+    type: "kamino-withdraw",
+    amountUsdg: need,
+    usdtOut: need,
+    purpose: "migrate",
+  });
+  plan.stages.push({ type: "swap", pair: "usdg-usdt", mode: "ExactIn", amount: need, purpose: "migrate" });
+  for (const v of active) {
+    const map = MIGRATION_VAULTS[v.key];
+    plan.stages.push({
+      type: "migrate-close",
+      key: v.key,
+      vaultId: v.vaultId,
+      positionId: v.positionId,
+      estRepaidUsdt: v.debtUsd,
+      estCol: v.supplyRaw / 10 ** v.supplyDecimals,
+      purpose: "migrate",
+    });
+    plan.stages.push({
+      type: "migrate-open",
+      key: v.key,
+      vaultId: map.toVault,
+      positionId: v.targetPositionId,
+      borrowUsdc: v.debtUsd,
+      purpose: "migrate",
+    });
+  }
+  plan.stages.push({
+    type: "swap-any",
+    inToken: "usdc",
+    outToken: "usdg",
+    amount: totalDebt,
+    purpose: "migrate",
+  });
+  plan.stages.push({ type: "kamino-deposit", amountUsdg: totalDebt, purpose: "migrate" });
+  return plan;
 }

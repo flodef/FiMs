@@ -6,12 +6,15 @@ import {
   buildKaminoTx,
   buildLendCollateralTx,
   buildLendTxFitted,
+  buildMigrateCloseTx,
+  buildMigrateOpenTx,
   buildSpendTransferTx,
   buildSwapTx,
   deserializeTx,
   fetchEarnEurc,
   fetchKaminoUsdg,
   fetchLendVaultPositions,
+  getMigrationPlan,
   getPlan,
   getRestorePlan,
   getTopupPlan,
@@ -29,6 +32,7 @@ import {
 import {
   distributeRepayRaw,
   explainSimFailure,
+  MIGRATION_VAULTS,
   RESTORE_MAX_USD,
   RESTORE_TOKENS,
   slippageBpsFor,
@@ -78,6 +82,10 @@ export async function restorePlanAction(
   return getRestorePlan(target, source, amount, direction, slippageBps);
 }
 
+export async function migrationPlanAction(): Promise<RebalancePlan> {
+  return getMigrationPlan();
+}
+
 interface BuiltTx {
   tx: string;
   size: number;
@@ -102,6 +110,9 @@ async function simulateOrFail(tx: string, slippageBps?: number) {
  * strand funds or repeat completed work.
  */
 export async function buildAction(stage: PlanStage): Promise<BuiltTx | BuiltTx[]> {
+  if (stage.purpose === "migrate" || stage.type === "migrate-close" || stage.type === "migrate-open") {
+    return buildMigrateStage(stage);
+  }
   if (
     stage.purpose === "topup" ||
     stage.purpose === "restore" ||
@@ -337,6 +348,155 @@ async function buildTopupStage(stage: PlanStage): Promise<BuiltTx> {
  * positions at build time; the JLP collateral-withdraw danger guard is re-checked
  * with fresh vault data. Kamino USDG is capped at 20k USD per restore.
  */
+/**
+ * Migration stages — built against FRESH state like restore, with an extra
+ * safety rule: nothing here relies on planned amounts strictly, collateral
+ * sweeps are wallet-capped, and every borrow is LTV-capped at the vault's
+ * collateral factor. Every tx is simulated before reaching the user.
+ */
+async function buildMigrateStage(stage: PlanStage): Promise<BuiltTx> {
+  const connection = rpc();
+
+  if (stage.type === "migrate-close") {
+    const vaults = await fetchLendVaultPositions();
+    const v = vaults.find(x => x.key === stage.key && x.vaultId === stage.vaultId && x.positionId === stage.positionId);
+    if (!v) throw new HttpError(422, `${stage.key} position (vault ${stage.vaultId}) introuvable — déjà migrée ?`);
+    if (MIGRATION_VAULTS[stage.key]?.fromVault !== stage.vaultId) {
+      throw new HttpError(422, `vault ${stage.vaultId} is not the USDT migration source for ${stage.key}`);
+    }
+    // the repay pulls USDT from the wallet — bail early if it clearly can't cover
+    const usdtRaw = await walletTokenBalanceRaw(connection, USDT_MINT);
+    const debtRaw = v.debt * 10 ** 6;
+    if (usdtRaw < debtRaw * 0.995) {
+      throw new HttpError(
+        422,
+        `USDT insuffisant pour rembourser ${stage.key}: ~${(debtRaw / 1e6).toFixed(0)} requis, ${(usdtRaw / 1e6).toFixed(0)} en wallet`,
+      );
+    }
+    const built = await buildMigrateCloseTx({ vaultId: v.vaultId, positionId: v.positionId });
+    const simulation = await simulateOrFail(built.txB64);
+    return {
+      tx: built.txB64,
+      size: built.size,
+      quote: { repaidUsdt: v.debt, colOut: v.supplyAmount },
+      simulation,
+    };
+  }
+
+  if (stage.type === "migrate-open") {
+    if (MIGRATION_VAULTS[stage.key]?.toVault !== stage.vaultId) {
+      throw new HttpError(422, `vault ${stage.vaultId} is not the USDC migration target for ${stage.key}`);
+    }
+    // sweep whatever collateral the close stage withdrew — wallet-capped
+    const mint = RESTORE_TOKENS[stage.key === "JLP" ? "jlp" : "jupsol"].mint;
+    const balRaw = await walletTokenBalanceRaw(connection, mint);
+    if (balRaw <= 0) {
+      throw new HttpError(422, `Pas de ${stage.key} en wallet — le stage migrate-close a-t-il bien été exécuté ?`);
+    }
+    // LTV-cap the borrow at the vault's collateral factor with headroom
+    const vaults = await fetchLendVaultPositions();
+    const src = vaults.find(x => x.key === stage.key);
+    const price = src?.supplyPriceUsd ?? 0;
+    const dec = src?.supplyDecimals ?? (stage.key === "JLP" ? 6 : 9);
+    if (!(price > 0)) throw new HttpError(422, `prix ${stage.key} indisponible`);
+    const cf = src?.collateralFactor ?? (stage.key === "JLP" ? 0.85 : 0.75);
+    const colUsd = (balRaw / 10 ** dec) * price;
+    const maxBorrow = colUsd * cf * 0.995;
+    const borrowRaw = Math.round(Math.min(stage.borrowUsdc, maxBorrow) * 10 ** 6);
+    if (borrowRaw <= 0) throw new HttpError(422, "borrow amount too small after LTV cap");
+    if (stage.borrowUsdc > maxBorrow * 1.001) {
+      throw new HttpError(
+        422,
+        `borrow ${stage.borrowUsdc.toFixed(0)} USDC dépasserait le collateral factor (${maxBorrow.toFixed(0)} max) — prix en défaveur, re-planifie`,
+      );
+    }
+    const built = await buildMigrateOpenTx({
+      vaultId: stage.vaultId,
+      positionId: stage.positionId,
+      colRaw: balRaw,
+      borrowRawUsdc: borrowRaw,
+    });
+    const simulation = await simulateOrFail(built.txB64);
+    return {
+      tx: built.txB64,
+      size: built.size,
+      quote: { colIn: balRaw / 10 ** dec, borrowedUsdc: borrowRaw / 1e6 },
+      simulation,
+    };
+  }
+
+  if (stage.type === "kamino-withdraw") {
+    // migration sizes run to the full debt — no restore/topup cap applies, the
+    // plan itself sized usdtOut to the fresh total debt with a small buffer
+    const usdtOut = stage.usdtOut;
+    if (!(usdtOut > 1)) throw new HttpError(422, "migration withdraw must cover the debt");
+    const kamino = await fetchKaminoUsdg();
+    if (!kamino.reserve) throw new HttpError(422, "no Kamino USDG deposit found");
+    const sized = await sizeUsdgForUsdt(usdtOut);
+    if (sized.usdg * 1e6 > kamino.amount * 1e6) {
+      throw new HttpError(
+        422,
+        `Kamino USDG insuffisant : ~${sized.usdg.toFixed(0)} requis, ${kamino.amount.toFixed(0)} disponibles — la seed ne couvre plus la dette`,
+      );
+    }
+    const built = await buildKaminoTx("withdraw", sized.usdg, kamino.reserve);
+    const simulation = await simulateOrFail(built.txB64);
+    return {
+      tx: built.txB64,
+      size: built.size,
+      quote: { usdgIn: sized.usdg, usdtOut, rate: sized.rate },
+      simulation,
+    };
+  }
+
+  if (stage.type === "swap" && stage.pair === "usdg-usdt") {
+    const usdgBal = await walletTokenBalance(connection, USDG_MINT);
+    const amountRaw = Math.min(Math.round(stage.amount * CAP * 1e6), Math.floor(usdgBal * 1e6));
+    if (amountRaw <= 0) throw new HttpError(422, "wallet USDG balance too low for swap");
+    const bps = slippageBpsFor(USDG_MINT, USDT_MINT);
+    const built = await buildSwapTx(USDG_MINT, USDT_MINT, amountRaw, "ExactIn", bps);
+    const simulation = await simulateOrFail(built.txB64, bps);
+    return {
+      tx: built.txB64,
+      size: built.size,
+      quote: { inAmount: built.quote.inAmount / 1e6, outAmount: built.quote.outAmount / 1e6 },
+      simulation,
+    };
+  }
+
+  if (stage.type === "swap-any") {
+    if (stage.inToken !== "usdc" || stage.outToken !== "usdg") {
+      throw new HttpError(422, "migration swap must be USDC → USDG");
+    }
+    // sweep the borrowed USDC — wallet-capped like restore
+    const balRaw = await walletTokenBalanceRaw(connection, RESTORE_TOKENS.usdc.mint);
+    const amountRaw = Math.min(Math.round(stage.amount * CAP * 1e6), balRaw);
+    if (amountRaw <= 0) throw new HttpError(422, "pas d'USDC en wallet — les stages migrate-open ont-ils été exécutés ?");
+    const bps = slippageBpsFor(RESTORE_TOKENS.usdc.mint, USDG_MINT, stage.slippageBps);
+    const built = await buildSwapTx(RESTORE_TOKENS.usdc.mint, USDG_MINT, amountRaw, "ExactIn", bps);
+    const simulation = await simulateOrFail(built.txB64, bps);
+    return {
+      tx: built.txB64,
+      size: built.size,
+      quote: { inAmount: built.quote.inAmount / 1e6, outAmount: built.quote.outAmount / 1e6 },
+      simulation,
+    };
+  }
+
+  if (stage.type === "kamino-deposit") {
+    const usdgBal = await walletTokenBalance(connection, USDG_MINT);
+    const amount = Math.min(stage.amountUsdg * RESTORE_DEPOSIT_CAP, usdgBal);
+    if (amount <= 0) throw new HttpError(422, "wallet USDG balance too low for Kamino deposit");
+    const kamino = await fetchKaminoUsdg();
+    if (!kamino.reserve) throw new HttpError(422, "no Kamino USDG reserve found");
+    const built = await buildKaminoTx("deposit", amount, kamino.reserve);
+    const simulation = await simulateOrFail(built.txB64);
+    return { tx: built.txB64, size: built.size, simulation };
+  }
+
+  throw new HttpError(422, "unsupported migrate stage");
+}
+
 async function buildRestoreStage(stage: PlanStage): Promise<BuiltTx> {
   const connection = rpc();
 

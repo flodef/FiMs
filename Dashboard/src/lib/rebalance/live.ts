@@ -34,6 +34,9 @@ import {
   type RestoreTarget,
   type RestoreToken,
   type RestoreVaultInput,
+  buildMigrationPlan,
+  MIGRATION_VAULTS,
+  type MigrationVaultInput,
 } from "./plan.js";
 
 export const USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
@@ -1024,4 +1027,109 @@ export async function buildEarnWithdrawTx(amountRaw: number): Promise<LendTxResu
   const tx = await finalizeTx(connection, ixs);
   if (tx.size > MAX_TX_BYTES) throw new Error(`earn withdraw tx too large (${tx.size} B)`);
   return tx;
+}
+
+// ---------------------------------------------------------------------------
+// Migration USDT → USDC vaults
+// ---------------------------------------------------------------------------
+
+/**
+ * Close-out operate for one migration leg: repay the entire debt
+ * (`debtAmountMode: "max"`) and withdraw the entire collateral
+ * (`colAmountMode: "max"`) in a single operate — the MIN_I128 sentinels settle
+ * exact amounts at execution, so interest accrued since the build is covered.
+ */
+export async function buildMigrateCloseTx(op: { vaultId: number; positionId: number }): Promise<LendTxResult> {
+  const connection = rpc();
+  const res = await getOperateIx({
+    vaultId: op.vaultId,
+    positionId: op.positionId,
+    colAmount: new BN(0),
+    debtAmount: new BN(0),
+    colAmountMode: "max",
+    debtAmountMode: "max",
+    connection,
+    signer: WALLET_PUB,
+    market: "main",
+    includeATASetup: true,
+  });
+  if (!res.ixs.length) throw new Error("migrate close: no instructions");
+  const tx = await finalizeTx(connection, [...res.ixs], [...res.addressLookupTableAccounts]);
+  if (tx.size > MAX_TX_BYTES) throw new Error(`migrate close tx too large (${tx.size} B)`);
+  return tx;
+}
+
+/**
+ * Open operate for one migration leg: deposit `colRaw` collateral and borrow
+ * `borrowRawUsdc` in a single operate. `positionId` 0 initialises a fresh
+ * position in the target vault (the SDK prepends the init instruction).
+ */
+export async function buildMigrateOpenTx(op: {
+  vaultId: number;
+  positionId: number;
+  colRaw: number;
+  borrowRawUsdc: number;
+}): Promise<LendTxResult> {
+  const connection = rpc();
+  const res = await getOperateIx({
+    vaultId: op.vaultId,
+    positionId: op.positionId,
+    colAmount: new BN(Math.round(op.colRaw)),
+    debtAmount: new BN(Math.round(op.borrowRawUsdc)),
+    connection,
+    signer: WALLET_PUB,
+    market: "main",
+    includeATASetup: true,
+  });
+  if (!res.ixs.length) throw new Error("migrate open: no instructions");
+  const tx = await finalizeTx(connection, [...res.ixs], [...res.addressLookupTableAccounts]);
+  if (tx.size > MAX_TX_BYTES) throw new Error(`migrate open tx too large (${tx.size} B)`);
+  return tx;
+}
+
+/** Every position the wallet holds in any Jupiter Lend vault (raw API rows). */
+export async function fetchAllLendPositions(): Promise<
+  { vaultId: number; positionId: number; supplyRaw: number; borrowRaw: number; supplySymbol: string; borrowSymbol: string }[]
+> {
+  const res = await fetch(`${JUP_LEND_API}/borrow/positions?users=${WALLET}`, {
+    headers: { "x-api-key": jupKey() },
+    signal: AbortSignal.timeout(FETCH_MS),
+  });
+  if (!res.ok) throw new Error(`jupiter lend positions → HTTP ${res.status}`);
+  const data: any = await res.json();
+  const list: any[] = Array.isArray(data) ? data : (data?.positions ?? data?.data ?? []);
+  return list.map(pos => ({
+    vaultId: Number(pos.vaultId ?? pos.vault?.id ?? pos.vault?.vaultId),
+    positionId: Number(pos.id ?? pos.positionId),
+    supplyRaw: Number(pos.supply ?? 0),
+    borrowRaw: Number(pos.borrow ?? 0),
+    supplySymbol: String(pos.vault?.supplyToken?.symbol ?? ""),
+    borrowSymbol: String(pos.vault?.borrowToken?.symbol ?? ""),
+  }));
+}
+
+/** Build the migration plan from live positions + Kamino seed. */
+export async function getMigrationPlan(): Promise<RebalancePlan> {
+  const [vaults, kamino, allPositions] = await Promise.all([
+    fetchLendVaultPositions(),
+    fetchKaminoUsdg(),
+    fetchAllLendPositions(),
+  ]);
+  const inputs: MigrationVaultInput[] = [];
+  for (const key of ["JLP", "JupSOL"] as const) {
+    const v = vaults.find(x => x.key === key && x.vaultId === MIGRATION_VAULTS[key].fromVault);
+    if (!v) continue;
+    const target = allPositions.find(p => p.vaultId === MIGRATION_VAULTS[key].toVault);
+    inputs.push({
+      key,
+      vaultId: v.vaultId,
+      positionId: v.positionId,
+      supplyRaw: v.supplyRaw,
+      supplyDecimals: v.supplyDecimals,
+      supplyPriceUsd: v.supplyPriceUsd,
+      debtUsd: v.debt * v.debtPriceUsd,
+      targetPositionId: target?.positionId ?? 0,
+    });
+  }
+  return buildMigrationPlan(inputs, kamino.amount);
 }

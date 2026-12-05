@@ -10,6 +10,8 @@ export const STAGE_LABEL: Record<PlanStage["type"], string> = {
   "earn-withdraw": "Jupiter Earn",
   "kamino-deposit": "Kamino deposit",
   "spend-transfer": "Card transfer",
+  "migrate-close": "Close USDT vault",
+  "migrate-open": "Open USDC vault",
 };
 
 export type StageStatus =

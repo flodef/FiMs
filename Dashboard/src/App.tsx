@@ -34,6 +34,7 @@ import { Drawer, StatusBadge, Toast } from "./components/ui";
 const Rebalance = lazy(() => import("./components/Rebalance"));
 const Topup = lazy(() => import("./components/Topup"));
 const Restore = lazy(() => import("./components/Restore"));
+const Migration = lazy(() => import("./components/Migration"));
 
 type Tab = "overview" | "positions" | "multiply" | "prices" | "convert";
 
@@ -149,7 +150,7 @@ export default function App() {
     open: false,
     editing: null,
   });
-  const [drawer, setDrawer] = useState<"prices" | "convert" | "rebalance" | "topup" | "restore" | null>(null);
+  const [drawer, setDrawer] = useState<"prices" | "convert" | "rebalance" | "topup" | "restore" | "migrate" | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<RestoreTarget | null>(null);
   const [toast, setToast] = useState<{ kind: "ok" | "error"; msg: string; duration?: number } | null>(null);
 
@@ -228,6 +229,7 @@ export default function App() {
     manageHint,
     onChanged: () => void refresh(),
     onEdit: (entry: ExtraComputation) => setPosSheet({ open: true, editing: entry }),
+    onMigrate: () => setDrawer("migrate"),
     onRestore: (target: RestoreTarget) => {
       setRestoreTarget(target);
       setDrawer("restore");
@@ -468,6 +470,25 @@ export default function App() {
                   setToast({
                     kind: "ok",
                     msg: lamports ? `${verb} ${label} · fees ${fmtSOL(lamports)} SOL` : `${verb} ${label}`,
+                    duration: 6000,
+                  });
+                }}
+              />
+            </Suspense>
+          </Drawer>
+        )}
+
+        {drawer === "migrate" && (
+          <Drawer title="Migration USDT → USDC" onClose={() => setDrawer(null)} wide>
+            <Suspense fallback={<p className="text-xs text-muted">Loading…</p>}>
+              <Migration
+                onOpenSettings={openSettings}
+                onDone={lamports => {
+                  setDrawer(null);
+                  refreshAfterExecution();
+                  setToast({
+                    kind: "ok",
+                    msg: lamports ? `Migration done · fees ${fmtSOL(lamports)} SOL` : "Migration done",
                     duration: 6000,
                   });
                 }}

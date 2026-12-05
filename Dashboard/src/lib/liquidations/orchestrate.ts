@@ -7,9 +7,10 @@ import {
   attributeLiquidations,
   groupByPosition,
   type AttributedLiquidation,
+  type PositionOp,
   type TickLiquidation,
 } from "./engine.js";
-import { scanOperates, scanTickLiquidations } from "./scan.js";
+import { resolveTicks, scanOperates, scanTickLiquidations } from "./scan.js";
 import { kvRead, kvWriteDurable } from "../storage.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -114,29 +115,90 @@ export function filterOccupied(
   });
 }
 
-export async function runFullScan(wallet: string, heliusUrl: string): Promise<LiquidationsResult> {
-  const operates = await scanOperates(wallet, SCAN_CUTOFF, heliusUrl);
+export interface ScanArtifacts {
+  version: 2;
+  scannedAt: number;
+  walletWatermark: string | null;
+  tickWatermarks: Record<string, string>;
+  operates: PositionOp[];
+  liquidations: TickLiquidation[];
+}
+
+/**
+ * Incremental scan — artifacts (operates, liquidation txs, watermarks) are
+ * immutable history persisted durably; a refresh only fetches signatures
+ * newer than the watermarks. First scan is full, later scans are seconds.
+ */
+export async function runScan(
+  wallet: string,
+  heliusUrl: string,
+  prior?: ScanArtifacts | null,
+): Promise<{ result: LiquidationsResult; artifacts: ScanArtifacts }> {
+  // --- wallet operates (incremental) ---
+  const newOps = await scanOperates(wallet, SCAN_CUTOFF, heliusUrl, prior?.walletWatermark ?? undefined);
+  const opKey = (o: PositionOp) => `${o.sig}:${o.nftId}:${o.time}`;
+  const seenOps = new Set((prior?.operates ?? []).map(opKey));
+  const operates = [...(prior?.operates ?? [])];
+  for (const o of newOps) if (!seenOps.has(opKey(o))) operates.push(o);
+
+  // wallet watermark: newest sig of this scan if any, else keep prior
+  // (scanOperates returns ops newest-first unordered — take max time)
+  let walletWatermark = prior?.walletWatermark ?? null;
+  if (newOps.length) {
+    const newest = newOps.reduce((a, b) => (a.time > b.time ? a : b));
+    // watermark must be a signature of the WALLET (any tx, not only operates) —
+    // but operates are what we scan for; using the newest operate sig means some
+    // non-operate txs get re-fetched next time. Cheap and correct — keep it simple.
+    if (!walletWatermark || newest.time > 0) walletWatermark = newest.sig;
+  }
+
+  // ticks in persisted artifacts may be null (resolution once failed silently);
+  // re-resolving is cheap — a handful of small account reads
+  const resolved = await resolveTicks(operates, heliusUrl);
+  for (let i = 0; i < operates.length; i++) operates[i] = resolved[i];
+
   const flows = groupByPosition(operates);
   const apiPositions = await fetchApiPositions(wallet);
-  const positions: PositionLiquidations[] = [];
 
+  // --- tick liquidations (incremental, per-vault) ---
+  const liqKey = (l: TickLiquidation) => `${l.sig}:${l.vaultId}`;
+  const seenLiqs = new Set((prior?.liquidations ?? []).map(liqKey));
+  const liquidations = [...(prior?.liquidations ?? [])];
+  const tickWatermarks: Record<string, string> = { ...(prior?.tickWatermarks ?? {}) };
+
+  // collect all tick addrs across active positions first — one scan per vault
+  const active: { vaultId: number; cfg: (typeof SCAN_VAULTS)[number]; apiPos: ApiPosition; flow: NonNullable<ReturnType<typeof flows.get>> }[] = [];
   for (const [vaultIdStr, cfg] of Object.entries(SCAN_VAULTS)) {
     const vaultId = Number(vaultIdStr);
-    // pick the flow matching the API position id for this vault (active position)
     const apiPos = apiPositions.find((p) => p.vaultId === vaultId && Number(p.borrow) > 0)
       ?? apiPositions.find((p) => p.vaultId === vaultId && Number(p.supply) > 0);
     if (!apiPos) continue;
     const flow = flows.get(`${vaultId}/${apiPos.id}`);
     if (!flow) continue;
+    active.push({ vaultId, cfg, apiPos, flow });
+  }
+  for (const { vaultId, cfg, flow } of active) {
+    const tickAddrs = flow.tickPath.map((t) => ({ addr: t.addr, tick: t.tick, vaultId }));
+    const { liquidations: newLiqs, newestSigs } = await scanTickLiquidations(
+      tickAddrs,
+      cfg.debtMint,
+      cfg.colMint,
+      heliusUrl,
+      tickWatermarks,
+    );
+    for (const l of newLiqs) if (!seenLiqs.has(liqKey(l))) liquidations.push(l);
+    for (const [addr, sig] of Object.entries(newestSigs)) tickWatermarks[addr] = sig;
+  }
+
+  // --- rebuild result from merged artifacts ---
+  const positions: PositionLiquidations[] = [];
+  for (const { vaultId, cfg, apiPos, flow } of active) {
     const currentSupply = Number(apiPos.supply);
     const exactTotal = Math.max(0, flow.netCol - currentSupply);
-
-    // scan all ticks this position visited for liquidation txs
-    const tickAddrs = flow.tickPath.map((t) => ({ addr: t.addr, tick: t.tick, vaultId }));
-    const rawLiqs = await scanTickLiquidations(tickAddrs, cfg.debtMint, cfg.colMint, heliusUrl);
-    const occupied = filterOccupied(flow.ops, rawLiqs);
-
-    // weight events by repaid debt, normalize to exact total
+    // zero-flow entries are failed liquidator spam (scan now skips them, but
+    // older artifacts may carry them) — they cannot be real absorptions
+    const vaultLiqs = liquidations.filter((l) => l.vaultId === vaultId && (l.totalDebt > 0 || l.totalCol > 0));
+    const occupied = filterOccupied(flow.ops, vaultLiqs);
     const attributed = attributeLiquidations(flow, occupied, exactTotal);
     const clusters = clusterEvents(attributed);
     const events: LiquidationRow[] = clusters.map((cluster) => {
@@ -152,22 +214,25 @@ export async function runFullScan(wallet: string, heliusUrl: string): Promise<Li
         costUsd: debtRepaid * (cfg.penaltyBps / 10_000),
       };
     });
-    const totalDebtRepaid = events.reduce((s, e) => s + e.debtRepaid, 0);
     positions.push({
       vaultId,
       nftId: apiPos.id,
       symbol: cfg.symbol,
       totalColLostExact: exactTotal / 10 ** cfg.colDecimals,
-      totalDebtRepaid,
+      totalDebtRepaid: events.reduce((s, e) => s + e.debtRepaid, 0),
       totalCostUsd: events.reduce((s, e) => s + e.costUsd, 0),
       events: events.sort((a, b) => b.time - a.time),
     });
   }
+  const scannedAt = Math.floor(Date.now() / 1000);
   return {
-    scannedAt: Math.floor(Date.now() / 1000),
-    positions,
-    totalCostUsd: positions.reduce((s, p) => s + p.totalCostUsd, 0),
-    note: "totaux exacts (reconstruction on-chain) — répartition par événement estimée",
+    result: {
+      scannedAt,
+      positions,
+      totalCostUsd: positions.reduce((s, p) => s + p.totalCostUsd, 0),
+      note: "totaux exacts (reconstruction on-chain) — répartition par événement estimée",
+    },
+    artifacts: { version: 2, scannedAt, walletWatermark, tickWatermarks, operates, liquidations },
   };
 }
 
@@ -176,19 +241,42 @@ export async function runFullScan(wallet: string, heliusUrl: string): Promise<Li
 // ---------------------------------------------------------------------------
 
 const STALE_AFTER_S = 12 * 3600;
-const KV_KEY = "liquidations:scan:v1";
+const KV_KEY = "liquidations:scan:v3";
+const KV_KEY_LEGACY = "liquidations:scan:v2";
+interface ScanStore {
+  result: LiquidationsResult;
+  artifacts: ScanArtifacts;
+}
 let cached: LiquidationsResult | null = null;
+let artifacts: ScanArtifacts | null = null;
 let scanning = false;
 let lastError: string | null = null;
 let coldLoaded = false;
 
-/** Cold-start hydration: a finished scan survives restarts/deploys — no rescan storm. */
+/** Cold-start hydration: scan artifacts + last result survive restarts/deploys. */
 async function hydrate(): Promise<void> {
   if (coldLoaded) return;
   coldLoaded = true;
   try {
-    const v = (await kvRead(KV_KEY)) as LiquidationsResult | null;
-    if (v?.positions && !cached) cached = v;
+    const v = (await kvRead(KV_KEY)) as ScanStore | null;
+    if (v?.result?.positions && !cached) cached = v.result;
+    if (v?.artifacts?.operates && !artifacts) artifacts = v.artifacts;
+    if (!artifacts) {
+      // legacy v2 artifacts: operates/watermark are still valid history, but the
+      // liquidation entries predate the enhanced-API discovery + v1-tx fix (they
+      // are mostly failed liquidator spam) — salvage operates only, rescan ticks.
+      const legacy = (await kvRead(KV_KEY_LEGACY)) as ScanStore | null;
+      if (legacy?.artifacts?.operates) {
+        artifacts = {
+          version: 2,
+          scannedAt: 0,
+          walletWatermark: legacy.artifacts.walletWatermark ?? null,
+          tickWatermarks: {},
+          operates: legacy.artifacts.operates,
+          liquidations: [],
+        };
+      }
+    }
   } catch {
     /* memory-only fallback */
   }
@@ -201,14 +289,17 @@ export function liquidationsCache(): { result: LiquidationsResult | null; scanni
 
 export async function refreshLiquidations(wallet: string, heliusUrl: string, force = false): Promise<void> {
   if (scanning) return;
+  await hydrate();
   if (!force && cached && Date.now() / 1000 - cached.scannedAt < STALE_AFTER_S) return;
   scanning = true;
   try {
-    cached = await runFullScan(wallet, heliusUrl);
+    const out = await runScan(wallet, heliusUrl, artifacts);
+    cached = out.result;
+    artifacts = out.artifacts;
     lastError = null;
-    // one durable write per scan (≤4/day) — user-requested persistence so restarts
-    // never rescan history; vastly cheaper than re-running minutes of RPC.
-    kvWriteDurable(KV_KEY, cached).catch(() => {});
+    // one durable write per scan (≤4/day) — the artifacts make every later scan
+    // incremental; history is never re-fetched.
+    kvWriteDurable(KV_KEY, { result: cached, artifacts } satisfies ScanStore).catch(() => {});
   } catch (e) {
     lastError = e instanceof Error ? e.message : String(e);
   } finally {
