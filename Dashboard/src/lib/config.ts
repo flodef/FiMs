@@ -49,7 +49,7 @@ export const WALLET_ROWS: { underlying: string; token: string; mint: string }[] 
 /** Jupiter stake program — staked-JUP positions (getStakedJup equivalent). */
 export const JUP_STAKE_PROGRAM = "voTpe3tHQ7AjQHMapgSue2HJFAh2cGsdokqN3XqmVSj";
 
-export const LTV_TARGETS: Record<string, number> = { EURC: 0, JLP: 0.82, JupSOL: 0.7 };
+export const LTV_TARGETS: Record<string, number> = { EURC: 0, JLP: 0.65, JupSOL: 0.55 };
 export const DANGER_RATIO = 0.95;
 /** Hysteresis buffer on warn alerts: an LTV warn notification only fires above target+buffer,
  *  and only clears back below target — rebalancing exactly at target no longer re-alerts on noise. */

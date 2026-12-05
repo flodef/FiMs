@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import fixture from "./__fixtures__/sheet-2026-11-06.json";
 import { computeDashboard } from "./compute.js";
+import { LTV_TARGETS } from "./config.js";
 import { convert, priceMapFromCells } from "./convert.js";
 import type { Inputs } from "./types.js";
 
@@ -68,9 +69,9 @@ describe("computeDashboard vs Strategy sheet 2026-11-06", () => {
   });
 
   test("ltv ratios + liquidation prices", () => {
-    close(c.D9, 1.0246341463414634);
+    close(c.D9, 1.2926153846153845);
     close(c.D11, 3.549535826962123);
-    close(c.D12, 1.0615714285714286);
+    close(c.D12, 1.351090909090909);
     close(c.D14, 92.21509911727605);
   });
 
@@ -208,7 +209,7 @@ describe("extra positions", () => {
       ]).collaterals.find(x => x.id === 9)!;
     expect(mk(0.851).level).toBe("danger"); // >= maxLtv 0.85
     const below = mk(0.84);
-    expect(below.level).toBe("warn"); // above the 0.82 target, below maxLtv
+    expect(below.level).toBe("warn"); // above the target, below maxLtv
     expect(below.maxLtv).toBe(0.85);
   });
 
@@ -250,9 +251,9 @@ describe("extra positions", () => {
     const debtJlp = inputs.positions.find(p => p.token === "USDT JLP")?.amount ?? 0;
     const debtJupsol = inputs.positions.find(p => p.token === "USDT JupSOL")?.amount ?? 0;
     expect(jlp.repayUnit).toBe("USDT");
-    expect(jlp.repayToTarget).toBeCloseTo(debtJlp * (1 - 0.82 / jlp.ltv), 6);
+    expect(jlp.repayToTarget).toBeCloseTo(debtJlp * (1 - LTV_TARGETS.JLP / jlp.ltv), 6);
     expect(jupsol.repayUnit).toBe("USDT");
-    expect(jupsol.repayToTarget).toBeCloseTo(debtJupsol * (1 - 0.7 / jupsol.ltv), 6);
+    expect(jupsol.repayToTarget).toBeCloseTo(debtJupsol * (1 - LTV_TARGETS.JupSOL / jupsol.ltv), 6);
     // sanity vs the sheet amounts quoted in the spec
     expect(debtJlp).toBeCloseTo(126292.28, 2);
     expect(debtJupsol).toBeCloseTo(82313.79, 2);
@@ -284,7 +285,7 @@ describe("extra positions", () => {
     ]);
     const c7 = r7.collaterals.find(x => x.id === 7)!;
     expect(c7.repayUnit).toBe("USDT");
-    expect(c7.repayToTarget).toBeCloseTo(50 * (1 - 0.82 / 0.9), 10);
+    expect(c7.repayToTarget).toBeCloseTo(50 * (1 - LTV_TARGETS.JLP / 0.9), 10);
 
     // extra at/below target → null
     const r8 = withExtras([
