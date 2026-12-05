@@ -191,7 +191,13 @@ export function attributeLiquidations(
   if (exactTotalCol <= 0 || !liqs.length) return [];
   // only events after the position's first op count
   const firstOp = flow.ops[0]?.time ?? 0;
-  const candidates = liqs.filter((l) => l.time >= firstOp);
+  // size threshold: a liquidation whose TOTAL repaid debt is small cannot
+  // materially involve the position (shares are pro-rata, never more than the
+  // tx total). Observed separation is wide — liquidations hitting the wallet
+  // repaid hundreds to thousands of dollars; other users' isolated tick
+  // liquidations are cents. 50 USDT (50e6 raw) sits cleanly in between.
+  const MIN_TX_DEBT_RAW = 50e6;
+  const candidates = liqs.filter((l) => l.time >= firstOp && l.totalDebt >= MIN_TX_DEBT_RAW);
   if (!candidates.length) return [];
   // weight = repaid debt of the tx (falls back to absorbed col, then equal);
   // positions in a tick absorb pro-rata, so bigger absorptions took more from

@@ -379,8 +379,8 @@ export async function scanTickLiquidations(
       }
       if (tx.meta?.err != null) continue;
       const flows = tokenFlows(tx);
-      const repaid = flows.get(debtMint)?.pos ?? 0;
-      const colOut = -(flows.get(colMint)?.neg ?? 0);
+      let repaid = flows.get(debtMint)?.pos ?? 0;
+      let colOut = -(flows.get(colMint)?.neg ?? 0);
       const hits = candidates.get(chunk[i])?.ticks ?? [];
       const byVault = new Map<number, number[]>();
       for (const h of hits) {
@@ -391,6 +391,14 @@ export async function scanTickLiquidations(
       const evs = parseLiquidateEvents(tx.meta?.logMessages ?? []);
       if (!evs.some(e => e.type === "liquidate" || e.type === "liquidateInfo")) continue; // not an actual liquidation
       const info = evs.find(e => e.type === "liquidateInfo");
+      // protocol-emitted amounts are exact even for batch liquidation txs whose
+      // token flows are muddied by swap legs — prefer them over flow extraction
+      const evCols = evs.filter(e => e.type === "liquidate").map(e => e.col);
+      const evDebts = evs.filter(e => e.type === "liquidate").map(e => e.debt);
+      if (evCols.length) {
+        repaid = evDebts.reduce((x, y) => x + y, 0);
+        colOut = evCols.reduce((x, y) => x + y, 0);
+      }
       for (const [vaultId, hitTicks] of byVault) {
         out.push({
           sig: chunk[i],
