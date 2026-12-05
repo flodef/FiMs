@@ -4,20 +4,12 @@ _isLoading, _isError, _updateFormula, _copyFormula, _isSubHour */
 /* exported onOpen, updateAssociate, sendCharity, reminderNewsLetter, updateValue, 
 checkValue */
 
-// ASSOCIATE COLS
-const INDEX_COL = 1; // Should be the "Index" column
-const NAME_COL = 2; // Should be the "Name" column
-const DONATED_COL = 3; // Should be the "Donated" column
-const DEPOSIT_COL = 5; // Should be the "Deposit" column
-const TOTAL_COL = 9; // Should be the "Total" column
-const EMAIL_COL = 10; // Should be the "EMail" column
-
 // PORTFOLIO COLS
-const DATA_COL = 16; // Should be the column containing the formula to copy
-const FORMULA_COL = 17; // Should be the column containing the formula update space
+const INDEX_COL = 1; // Should be the "Index" column
+const INVESTED_COL = 9; // Should be the "Invested" column
+const DATA_COL = 20; // Should be the column containing the formula to copy
 
 // SHEET NAMES
-const ASSOCIATE = "Associate"; // The "Associate" sheet name
 const ASSMODEL = "AssociateModel"; // The "AssociateModel" sheet name
 const PORTFOLIO = "Portfolio"; // The "Portfolio" sheet name
 
@@ -37,7 +29,7 @@ function onOpen() {
 function updateValue() {
   // Modify the cell to update the formula and load fresh data
   const sheet = _getSheet(PORTFOLIO);
-  _updateFormula(sheet, 1, FORMULA_COL);
+  _updateFormula(sheet, 1, DATA_COL + 1);
 
   // Set an update flag into the cache
   const cache = CacheService.getScriptCache();
@@ -89,18 +81,17 @@ function checkValue() {
 function updateAssociate() {
   // Update the associates from the db
   const portfolioSheet = _getSheet(PORTFOLIO);
-  _updateFormula(portfolioSheet, 1, FORMULA_COL + 1);
+  _updateFormula(portfolioSheet, 1, DATA_COL + 2);
 
   // Retrieve associate main data
-  const associateSheet = _getSheet(ASSOCIATE);
-  const associateArray = associateSheet.getSheetValues(FR, FC, -1, -1);
+  const data = portfolioSheet.getSheetValues(FR + 1, FC, -1, -1); // Skip the first row as it's FiMs
 
-  for (let i = 0; i < associateArray.length; ++i) {
+  for (let i = 0; i < data.length; ++i) {
     // Retrieve associate account data
-    const depo = associateArray[i][DEPOSIT_COL - 1];
+    const invested = data[i][INVESTED_COL - 1];
 
-    if (depo > 0) {
-      const index = associateArray[i][INDEX_COL - 1];
+    if (invested > 0) {
+      const index = data[i][INDEX_COL - 1];
 
       // If the sheet does not exist, create a new associate sheet from the model
       const sheet = _copySheetFromModel(index, ASSMODEL);
@@ -111,8 +102,12 @@ function updateAssociate() {
       const array = sheet.getSheetValues(FR, FC, 2, -1);
 
       // Do a copy only if it is the first day of the month and the copy has not already been done
-      if (array[0][0].getDate() == 1 && _toStringDate(array[0][0]) != _toStringDate(array[1][0])) {
-        _insertFirstRow(sheet, null, true);
+      if (
+        new Date(array[0][0]).getDate() == 1 && // first day of the month
+        (_toStringDate(array[0][0]) != _toStringDate(array[1][0]) || // copy not done
+          array[1][0].toString() === '') // first month ever
+      ) {
+          _insertFirstRow(sheet, null, true);
         _setRangeValues(sheet, FR + 1, FC, [array[0]]); // Copy only values into previous row (archive)
 
         const date = _toDate(); // Get date without hours
@@ -122,70 +117,3 @@ function updateAssociate() {
   }
 }
 
-// SHOULD RUN ONCE A MONTH
-function reminderNewsLetter() {
-  // Retrieve associate main data
-  const sheet = _getSheet(ASSOCIATE);
-  const array = sheet.getSheetValues(FR, FC, -1, -1);
-
-  // List all newsletter subscribers
-  const object = "Associate Mail Reminder /!\\ BCC /!\\";
-  let list = "";
-  for (let i = 0; i < array.length; ++i) {
-    list += parseInt(array[i][TOTAL_COL - 1]) > 0 ? array[i][EMAIL_COL - 1] + "," : "";
-  }
-
-  // Message with list send to myself
-  if (list != "") {
-    _sendMessage(object, list.slice(0, -1)); // Remove last comma at the end of the list
-  }
-}
-
-// SHOULD RUN ONCE A MONTH
-function sendCharity() {
-  const x = new Date();
-  const m = x.getMonth();
-  if (m == FM) {
-    // Retrieve associate main data
-    const sheet = _getSheet(ASSOCIATE);
-    const array = sheet.getSheetValues(FR, FC, -1, -1);
-
-    const object = "Don annuel à une oeuvre de charité";
-    let recap = "Liste des dons :\n";
-    let total = 0;
-    for (let i = 0; i < array.length; ++i) {
-      // Retrieve associate account data
-      const name = array[i][NAME_COL - 1];
-      const char = array[i][DONATED_COL - 1];
-      const mail = array[i][EMAIL_COL - 1];
-
-      // Send charity message if amount <= -1
-      if (char <= -1) {
-        const money = _round(-char, 2, " €");
-        const message =
-          "Cher(e) " +
-          name +
-          ",\n\n" +
-          "Tout d'abord, mes meilleurs voeux pour cette nouvelle année qui commence, je l'espère, le plus magnifiquement pour toi.\n\n" +
-          "Comme chaque année, je tiens tout particulièrement à reverser 10% des gains récoltés par notre projet de financement participatif.\n" +
-          "Cette année, ce pourcentage représente la somme de " +
-          money +
-          " !\n\n" +
-          "Tu recevras donc très prochainement cet argent sur ton compte.\n" +
-          "Libre à toi de le verser ou non à l'association ou personne de ton choix.\n\n" +
-          "Enfin, toute ma reconnaissance pour ta confiance et ton investissement qui aide, à notre échelle, l'épanouissement de l'économie locale et solidaire.\n\n" +
-          "Je te renouvelle tous mes voeux de bonheur, de joie et de prosperité.\n\n" +
-          "Flo";
-
-        GmailApp.sendEmail(mail, object, message);
-
-        total += -char;
-        recap += " - " + name + " (" + mail + ") : don de " + money + "\n";
-      }
-    }
-
-    // Recap message send to myself
-    recap += "\nTOTAL = " + _round(total, 2, " €");
-    _sendMessage(object, recap);
-  }
-}

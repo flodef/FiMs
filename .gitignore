@@ -33,3 +33,6 @@ yarn.lock
 # personal
 TODO
 test
+
+# Clasp project containing a hardcoded API key — never commit
+GoogleAppsScript - 154wqNn/
