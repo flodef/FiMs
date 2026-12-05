@@ -5,6 +5,7 @@ import { fixtureMode } from "../lib/fixture";
 import { fmtEUR, fmtNum, fmtPct } from "../lib/format";
 import type { RestoreTarget } from "../lib/rebalance/plan";
 import type { PositionRow as Row } from "../lib/types";
+import { LiquidationsInfo } from "./Liquidations";
 import { Card, CardTitle, LtvGauge } from "./ui";
 
 const firstWord = (t: string) => t.trim().split(/\s+/)[0] ?? t;
@@ -334,7 +335,7 @@ export function Positions({
 
       {(borrowBase.length > 0 || borrowEntries.length > 0) && (
         <Card>
-          <CardTitle>Jupiter Borrow</CardTitle>
+          <CardTitle right={<LiquidationsInfo />}>Jupiter Borrow</CardTitle>
           <div className="-mx-1 divide-y divide-line/60">
             {baseBundles.bundles.map(b => (
               <BundleView key={b.col.token} b={b} alert={alertFor(b.col.token, undefined)} />

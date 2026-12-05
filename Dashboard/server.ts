@@ -16,6 +16,7 @@ import offchain from "./api/offchain.js";
 import positions from "./api/positions.js";
 import pushSubscribe from "./api/push/subscribe.js";
 import rebalance from "./api/rebalance.js";
+import liquidations, { warmupLiquidations } from "./api/liquidations.js";
 import type { VercelRequest, VercelResponse } from "./api/_lib.js";
 
 type Handler = (req: VercelRequest, res: VercelResponse) => unknown;
@@ -29,6 +30,7 @@ const routes: Record<string, Handler> = {
   "/api/offchain": offchain,
   "/api/positions": positions,
   "/api/rebalance": rebalance,
+  "/api/liquidations": liquidations,
   "/api/push/subscribe": pushSubscribe,
 };
 
@@ -174,4 +176,5 @@ createServer((req, res) => {
   void serveStatic(pathname, req.method ?? "GET", res);
 }).listen(port, "0.0.0.0", () => {
   console.log(`fims-dashboard listening on :${port}`);
+  warmupLiquidations();
 });
