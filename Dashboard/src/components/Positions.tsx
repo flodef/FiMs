@@ -223,7 +223,6 @@ export function Positions({
   onChanged,
   onEdit,
   onRestore,
-  onMigrate,
 }: {
   r: DashboardResult;
   positions: Row[];
@@ -232,7 +231,6 @@ export function Positions({
   onChanged: () => void;
   onEdit: (entry: ExtraComputation) => void;
   onRestore?: (target: RestoreTarget) => void;
-  onMigrate?: () => void;
 }) {
   const [confirm, setConfirm] = useState<{ id: number; title: string; summary: string } | null>(null);
 
@@ -340,15 +338,6 @@ export function Positions({
           <CardTitle
             right={
               <span className="flex items-center gap-1">
-                {onMigrate && (
-                  <button
-                    onClick={onMigrate}
-                    className="rounded-md border border-line px-2 py-0.5 text-[10px] font-medium text-muted hover:bg-card2 hover:text-accent"
-                    title="Migrer les positions vers les vaults USDC (taux plus bas)"
-                  >
-                    USDT→USDC
-                  </button>
-                )}
                 <LiquidationsInfo />
               </span>
             }

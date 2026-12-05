@@ -214,14 +214,17 @@ export async function runScan(
         costUsd: debtRepaid * (cfg.penaltyBps / 10_000),
       };
     });
+    // dust events (rounding artifacts of the proportional split, or liquidations
+    // that barely grazed the position) carry no information — hide them
+    const visible = events.filter((e) => e.costUsd >= 0.5 || e.colLost >= 0.01);
     positions.push({
       vaultId,
       nftId: apiPos.id,
       symbol: cfg.symbol,
       totalColLostExact: exactTotal / 10 ** cfg.colDecimals,
-      totalDebtRepaid: events.reduce((s, e) => s + e.debtRepaid, 0),
-      totalCostUsd: events.reduce((s, e) => s + e.costUsd, 0),
-      events: events.sort((a, b) => b.time - a.time),
+      totalDebtRepaid: visible.reduce((s, e) => s + e.debtRepaid, 0),
+      totalCostUsd: visible.reduce((s, e) => s + e.costUsd, 0),
+      events: visible.sort((a, b) => b.time - a.time),
     });
   }
   const scannedAt = Math.floor(Date.now() / 1000);
