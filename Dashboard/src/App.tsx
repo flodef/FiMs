@@ -127,6 +127,15 @@ function InfoPopover({ r, sources, nowMs }: { r: DashboardResult; sources: Input
 
 export default function App() {
   const { inputs, auth, offline, sessionExpired, loading, now, refresh, setAuth } = useDashboard();
+
+  // After an on-chain execution the upstream indexers (Jupiter/Kamino APIs) lag
+  // behind the chain: a single immediate refresh still shows pre-tx state.
+  // Re-refresh on a staggered schedule so the UI catches up within ~2.5 min —
+  // the server's post-execution grace window keeps those reads live.
+  const refreshAfterExecution = useCallback(() => {
+    void refresh();
+    for (const ms of [8_000, 20_000, 45_000, 90_000, 150_000]) setTimeout(() => void refresh(), ms);
+  }, [refresh]);
   // one active instance at a time (tabs + installed app) — a second window shows
   // a lock screen; « Use here » steals the Web Lock. Skipped in fixture mode.
   const { blocked, takeOver } = useSingleInstance(
@@ -410,7 +419,7 @@ export default function App() {
                 onOpenSettings={openSettings}
                 onDone={lamports => {
                   setDrawer(null);
-                  void refresh();
+                  refreshAfterExecution();
                   setToast({
                     kind: "ok",
                     msg: lamports ? `Rebalance done · fees ${fmtSOL(lamports)} SOL` : "Rebalance done",
@@ -429,7 +438,7 @@ export default function App() {
                 onOpenSettings={openSettings}
                 onDone={lamports => {
                   setDrawer(null);
-                  void refresh();
+                  refreshAfterExecution();
                   setToast({
                     kind: "ok",
                     msg: lamports ? `Card topped up · fees ${fmtSOL(lamports)} SOL` : "Card topped up",
@@ -455,7 +464,7 @@ export default function App() {
                   const label = RESTORE_TITLE[restoreTarget];
                   const verb = direction === "sell" ? "Sold" : "Restored";
                   setDrawer(null);
-                  void refresh();
+                  refreshAfterExecution();
                   setToast({
                     kind: "ok",
                     msg: lamports ? `${verb} ${label} · fees ${fmtSOL(lamports)} SOL` : `${verb} ${label}`,

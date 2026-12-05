@@ -103,10 +103,23 @@ export async function setLastGood(source: string, data: unknown): Promise<void> 
  * positions instead of serving the pre-execution snapshot for the rest of the
  * TTL window. Memory only — Neon is never involved.
  */
+let lastGoodBypassUntil = 0;
+
 export function invalidateLastGood(): void {
   for (const key of [...kvMem.keys()]) {
     if (key.startsWith(LASTGOOD_PREFIX)) kvMem.delete(key);
   }
+  // Post-execution grace window: upstream indexers (Jupiter/Kamino APIs) lag
+  // behind the chain, so the first refetch after a run still returns pre-tx
+  // state. Bypass the TTL cache for a few minutes so every dashboard read
+  // actually refetches — otherwise the stale refetch would be cached again
+  // for the whole TTL and the user thinks the transaction did nothing.
+  lastGoodBypassUntil = Date.now() + 180_000;
+}
+
+/** True while the post-execution grace window is active: skip TTL cache hits. */
+export function lastGoodBypassed(): boolean {
+  return Date.now() < lastGoodBypassUntil;
 }
 
 let pushSubsCache: string[] | null = null;

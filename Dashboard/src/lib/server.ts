@@ -7,7 +7,7 @@ import { fetchJupiter } from "./sources/jupiter.js";
 import { fetchKamino } from "./sources/kamino.js";
 import { fetchJupiterPrices, livePriceRow } from "./sources/prices.js";
 import { fetchSanctum, type SanctumRaw } from "./sources/sanctum.js";
-import { getLastGood, offchainGet, setLastGood, trackedList } from "./storage.js";
+import { getLastGood, lastGoodBypassed, offchainGet, setLastGood, trackedList } from "./storage.js";
 import { WALLET } from "./config.js";
 import { RESTORE_TOKENS } from "./rebalance/plan.js";
 import type {
@@ -69,7 +69,7 @@ async function withLastGood<T>(
   ttlMs = 0,
 ): Promise<SourceOutcome<T>> {
   const now = Date.now();
-  if (ttlMs > 0) {
+  if (ttlMs > 0 && !lastGoodBypassed()) {
     const lg = await getLastGood<T>(source);
     if (lg && now - lg.at < ttlMs) return { data: lg.data, ok: true, stale: false, at: lg.at };
   }
