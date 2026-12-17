@@ -134,7 +134,7 @@ export function groupByPosition(ops: PositionOp[]): Map<string, PositionFlow> {
     f.ops.push(o);
     f.netCol += o.col;
     f.netDebt += o.debt;
-    if (o.tick != null && o.finalTickAddr && !f.tickPath.some((t) => t.tick === o.tick)) {
+    if (o.tick != null && o.finalTickAddr && !f.tickPath.some(t => t.tick === o.tick)) {
       f.tickPath.push({ tick: o.tick, addr: o.finalTickAddr });
     }
   }
@@ -197,7 +197,7 @@ export function attributeLiquidations(
   // repaid hundreds to thousands of dollars; other users' isolated tick
   // liquidations are cents. 50 USDT (50e6 raw) sits cleanly in between.
   const MIN_TX_DEBT_RAW = 50e6;
-  const candidates = liqs.filter((l) => l.time >= firstOp && l.totalDebt >= MIN_TX_DEBT_RAW);
+  const candidates = liqs.filter(l => l.time >= firstOp && l.totalDebt >= MIN_TX_DEBT_RAW);
   if (!candidates.length) return [];
   // weight = repaid debt of the tx (falls back to absorbed col, then equal);
   // positions in a tick absorb pro-rata, so bigger absorptions took more from
@@ -206,7 +206,7 @@ export function attributeLiquidations(
   const w = (l: TickLiquidation) => l.totalDebt || l.totalCol || 1;
   const weightSum = candidates.reduce((s, l) => s + w(l), 0);
   return candidates
-    .map((l) => {
+    .map(l => {
       const share = w(l) / weightSum;
       const colLost = exactTotalCol * share;
       // per-tx collateral/debt ratio converts the attributed collateral loss

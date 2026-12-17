@@ -23,7 +23,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
   if (!result) {
-    return sendJson(res, 200, { scanning: scanning || undefined, error: scanning ? undefined : (error ?? "scan not started") });
+    return sendJson(res, 200, {
+      scanning: scanning || undefined,
+      error: scanning ? undefined : (error ?? "scan not started"),
+    });
   }
   return sendJson(res, 200, { ...result, scanning: scanning || undefined, error: error ?? undefined });
 }

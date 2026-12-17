@@ -1,4 +1,4 @@
-import { DANGER_RATIO, type SpendCard } from "../config.js";
+import { DANGER_RATIO, USD_STABLES, type SpendCard } from "../config.js";
 
 export type RebalanceKey = "JLP" | "JupSOL";
 
@@ -13,6 +13,9 @@ export interface PlanPositionInput {
   /** debt token price in USD */
   debtPriceUsd: number;
   target: number;
+  debtMint?: string;
+  debtSymbol?: string;
+  debtDecimals?: number;
 }
 
 export interface PositionDelta {
@@ -28,6 +31,9 @@ export interface PositionDelta {
   /** current borrow in USDT units (repay cap) */
   debt: number;
   target: number;
+  debtSymbol?: string;
+  debtMint?: string;
+  debtDecimals?: number;
 }
 
 export interface LendOp {
@@ -38,7 +44,7 @@ export interface LendOp {
   deltaUsdt: number;
 }
 
-export type StagePurpose = "rebalance" | "topup" | "restore" | "migrate";
+export type StagePurpose = "rebalance" | "topup" | "restore" | "switch";
 
 // ---------- restore (FiMs Diff → target token) ----------
 
@@ -71,6 +77,13 @@ export type PlanStage =
       usdtOut: number;
       /** exact USDG to withdraw — restore plans (sized directly, no usdtOut quote) */
       usdgOut?: number;
+      /** target token the withdraw must ultimately cover — absent = USDT */
+      outMint?: string;
+      outSymbol?: string;
+      outDecimals?: number;
+      /** switch seed: the position whose debt the withdraw must cover */
+      fromVaultId?: number;
+      fromPositionId?: number;
       /** absent = rebalance */
       purpose?: StagePurpose;
     }
@@ -125,29 +138,71 @@ export type PlanStage =
       amountUsdg: number;
       /** display only — quoted USDG from the swap */
       estUsdg?: number;
+      /** when set: deposit = fresh wallet USDG balance − this baseline (sweep) */
+      baselineRaw?: number;
       purpose?: StagePurpose;
     }
   | {
-      type: "migrate-close";
-      key: RebalanceKey;
-      /** old USDT-debt vault (50 JLP / 52 JupSOL) */
-      vaultId: number;
-      positionId: number;
-      /** display-only estimates — repaid debt (USDT) and withdrawn collateral units */
-      estRepaidUsdt?: number;
-      estCol?: number;
+      type: "swap-mint";
+      inMint: string;
+      inSymbol: string;
+      inDecimals: number;
+      outMint: string;
+      outSymbol: string;
+      outDecimals: number;
+      /** ExactIn amount in INPUT token units — validation cap, never trusted */
+      amount: number;
+      /** when set: amount = fresh wallet balance − this raw baseline (sweep) */
+      baselineRaw?: number;
+      slippageBps?: number;
       purpose?: StagePurpose;
     }
   | {
-      type: "migrate-open";
+      type: "switch-move";
       key: RebalanceKey;
-      /** new USDC-debt vault (8 JLP / 13 JupSOL) */
+      fromVaultId: number;
+      fromPositionId: number;
+      toVaultId: number;
+      /** 0 = create the position inside the tx */
+      toPositionId: number;
+      debtSymbol: string;
+      newSymbol: string;
+      /** display only — debt moved, in USD */
+      debtUsd: number;
+      /** display only — LTV of the new position right after the move */
+      newLtv: number;
+      purpose?: "switch";
+    }
+  | {
+      type: "switch-shift";
+      key: RebalanceKey;
+      fromVaultId: number;
+      fromPositionId: number;
+      toVaultId: number;
+      toPositionId: number;
+      debtSymbol: string;
+      newSymbol: string;
+      /** display/validation caps in USD */
+      withdrawUsd: number;
+      borrowUsd: number;
+      /** final tour: borrow covers the whole remaining debt (repay-max close follows) */
+      final?: boolean;
+      /** post-close sweep: withdraw max + deposit, no borrow (debt already 0) */
+      closeout?: boolean;
+      purpose?: "switch";
+    }
+  | {
+      type: "switch-repay";
+      key: RebalanceKey;
       vaultId: number;
-      /** 0 = create the position (vault 13); reuse the existing empty one when set (vault 8) */
       positionId: number;
-      /** planned USDC borrow, USD units — matches the repaid USDT debt */
-      borrowUsdc: number;
-      purpose?: StagePurpose;
+      inSymbol: string;
+      outSymbol: string;
+      /** display/validation cap in USD — the borrow being round-tripped */
+      amountUsd: number;
+      /** final tour: repay max-mode (closes the old debt exactly) */
+      final?: boolean;
+      purpose?: "switch";
     }
   | {
       type: "spend-transfer";
@@ -194,6 +249,9 @@ function positionDelta(p: PlanPositionInput): PositionDelta {
     borrowUsdt,
     debt: p.debt,
     target: p.target,
+    debtSymbol: p.debtSymbol,
+    debtMint: p.debtMint,
+    debtDecimals: p.debtDecimals,
   };
 }
 
@@ -245,6 +303,51 @@ export function buildPlan(positions: PlanPositionInput[], kaminoUsdg: number): R
   const plan: RebalancePlan = { positions: deltas, stages: [], kaminoUsdg, error: null };
   if (acting.length === 0) return plan;
 
+  // debt-token generalization: all acting positions must share one stable —
+  // USDT keeps the legacy swap stages, anything else swaps through mint-generic legs
+  const symbols = [...new Set(acting.map(d => (d.debtSymbol ?? "USDT").toUpperCase()))];
+  if (symbols.length > 1) {
+    plan.error = `Mixed debt tokens (${symbols.join(" + ")}) — rebalance one collateral at a time`;
+    return plan;
+  }
+  const debtSym = symbols[0];
+  const debtMeta = acting[0] ? positions.find(p => p.key === acting[0].key) : undefined;
+  const debtOf = { mint: debtMeta?.debtMint ?? "", decimals: debtMeta?.debtDecimals ?? 6 };
+  const USDG = { mint: USD_STABLES.USDG.mint, decimals: USD_STABLES.USDG.decimals };
+  const isUsdt = debtSym === "USDT";
+  const toDebt = (amount: number): PlanStage =>
+    isUsdt
+      ? { type: "swap", pair: "usdg-usdt", mode: "ExactIn", amount }
+      : {
+          type: "swap-mint",
+          inMint: USDG.mint,
+          inSymbol: "USDG",
+          inDecimals: USDG.decimals,
+          outMint: debtOf.mint,
+          outSymbol: debtSym,
+          outDecimals: debtOf.decimals,
+          amount,
+        };
+  const fromDebt = (amount: number): PlanStage =>
+    isUsdt
+      ? { type: "swap", pair: "usdt-usdg", mode: "ExactIn", amount }
+      : {
+          type: "swap-mint",
+          inMint: debtOf.mint,
+          inSymbol: debtSym,
+          inDecimals: debtOf.decimals,
+          outMint: USDG.mint,
+          outSymbol: "USDG",
+          outDecimals: USDG.decimals,
+          amount,
+        };
+  const withdraw = (amount: number): PlanStage => ({
+    type: "kamino-withdraw",
+    amountUsdg: amount,
+    usdtOut: amount,
+    ...(isUsdt ? {} : { outMint: debtOf.mint, outSymbol: debtSym, outDecimals: debtOf.decimals }),
+  });
+
   const kaminoShort = (need: number) => {
     if (kaminoUsdg + 1e-9 < need) {
       plan.error = `Insufficient Kamino USDG: need ~${need.toFixed(2)}, have ${kaminoUsdg.toFixed(2)}`;
@@ -255,11 +358,7 @@ export function buildPlan(positions: PlanPositionInput[], kaminoUsdg: number): R
     // Both deficit: withdraw USDG (sized by an ExactOut quote at build) → swap ALL of it ExactIn → repay both
     const total = repays.reduce((s, d) => s + d.repayUsdt, 0);
     kaminoShort(total);
-    plan.stages = [
-      { type: "kamino-withdraw", amountUsdg: total, usdtOut: total },
-      { type: "swap", pair: "usdg-usdt", mode: "ExactIn", amount: total },
-      { type: "lend", ops: repays.map(d => lendOp(d, -d.repayUsdt)) },
-    ];
+    plan.stages = [withdraw(total), toDebt(total), { type: "lend", ops: repays.map(d => lendOp(d, -d.repayUsdt)) }];
     return plan;
   }
 
@@ -268,7 +367,7 @@ export function buildPlan(positions: PlanPositionInput[], kaminoUsdg: number): R
     const total = borrows.reduce((s, d) => s + d.borrowUsdt, 0);
     plan.stages = [
       { type: "lend", ops: borrows.map(d => lendOp(d, d.borrowUsdt)) },
-      { type: "swap", pair: "usdt-usdg", mode: "ExactIn", amount: total },
+      fromDebt(total),
       { type: "kamino-deposit", amountUsdg: total },
     ];
     return plan;
@@ -287,17 +386,13 @@ export function buildPlan(positions: PlanPositionInput[], kaminoUsdg: number): R
     kaminoShort(rest);
     plan.stages = [
       { type: "lend", ops: firstLend },
-      { type: "kamino-withdraw", amountUsdg: rest, usdtOut: rest },
-      { type: "swap", pair: "usdg-usdt", mode: "ExactIn", amount: rest },
+      withdraw(rest),
+      toDebt(rest),
       { type: "lend", ops: [lendOp(d, -rest)] },
     ];
   } else if (M > D) {
     const rest = M - D;
-    plan.stages = [
-      { type: "lend", ops: firstLend },
-      { type: "swap", pair: "usdt-usdg", mode: "ExactIn", amount: rest },
-      { type: "kamino-deposit", amountUsdg: rest },
-    ];
+    plan.stages = [{ type: "lend", ops: firstLend }, fromDebt(rest), { type: "kamino-deposit", amountUsdg: rest }];
   } else {
     plan.stages = [{ type: "lend", ops: firstLend }];
   }
@@ -700,6 +795,344 @@ const STABLE_MINTS = new Set([
   "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
 ]);
 /** Volatile-pair slippage choices exposed in Settings (bps). */
+// ---------------------------------------------------------------------------
+// Counterparty switch (move a Jupiter Lend position's debt to another stable)
+// ---------------------------------------------------------------------------
+
+/**
+ * Which position a switch deposits/borrows into: the planned id when the plan
+ * targeted an existing position; otherwise — the plan said "create" (0) — the
+ * wallet's largest existing position in that vault (it may have been created by
+ * an earlier tour of this very run, or pre-exist empty); 0 only when none exists.
+ */
+export function resolveTargetPositionId(
+  positions: { vaultId: number; positionId: number; supplyRaw: number }[],
+  vaultId: number,
+  planned: number,
+): number {
+  if (planned !== 0) return planned;
+  let best: { positionId: number; supplyRaw: number } | null = null;
+  for (const p of positions) {
+    if (p.vaultId !== vaultId) continue;
+    if (!best || p.supplyRaw > best.supplyRaw) best = p;
+  }
+  return best?.positionId ?? 0;
+}
+
+/** Hardcoded risk notes for stables with structural caveats. */
+export const RISKY_STABLES: Record<string, string> = {
+  USDGO:
+    "Token-2022 avec permanent delegate : l'émetteur peut saisir les tokens ; liquidité et routes de swap limitées",
+};
+
+export interface SwitchPositionInput {
+  vaultId: number;
+  positionId: number;
+  debtRaw: number;
+  debtMint: string;
+  debtSymbol: string;
+  debtDecimals: number;
+  debtPriceUsd: number;
+  colRaw: number;
+  colDecimals: number;
+  colPriceUsd: number;
+  /** max LTV of the SOURCE vault as a fraction (e.g. 0.85) — caps withdrawals */
+  collateralFactor: number;
+}
+
+export interface SwitchTargetInput {
+  vaultId: number;
+  /** 0 = create a new position in the target vault */
+  positionId: number;
+  borrowMint: string;
+  borrowSymbol: string;
+  borrowDecimals: number;
+  borrowPriceUsd: number;
+  /** max LTV as a fraction (e.g. 0.85) */
+  collateralFactor: number;
+  /** raw units */
+  borrowable: number;
+  /** raw units */
+  minimumBorrowing: number;
+  /** existing target position state (positionId ≠ 0) — defaults to empty */
+  existingColRaw?: number;
+  existingDebtRaw?: number;
+}
+
+export interface SwitchPlanInput {
+  key: RebalanceKey;
+  from: SwitchPositionInput;
+  to: SwitchTargetInput;
+  kaminoUsdg: number;
+  /** wallet balances at plan time, raw units */
+  baselines: { oldTokenRaw: number; newTokenRaw: number; usdgRaw: number };
+}
+
+export interface SwitchPlanResult {
+  mode: "seed" | "loop";
+  stages: PlanStage[];
+  tours: number;
+  debtUsd: number;
+  colUsd: number;
+  newLtv: number;
+  seedNeededUsd: number;
+  error: string | null;
+}
+
+const SWITCH_MAX_TOURS = 30;
+/** safety headroom under the vault's collateral factor */
+const SWITCH_LTV_BUFFER = 0.01;
+/** seed buffer over the debt (interest accrual between build and execution) */
+const SEED_BUFFER = 1.003;
+/** final loop tour borrow buffer (covers interest + swap slippage for the repay-max close) */
+const LOOP_FINAL_BUFFER = 1.005;
+
+const isUsdg = (symbol: string) => symbol.toLowerCase() === "usdg";
+
+/**
+ * Pure counterparty-switch planner.
+ *
+ * SEED mode (Kamino USDG covers the debt): withdraw seed → swap into the old
+ * debt token → ONE tx repays+withdraws the old position and deposits+borrows
+ * the same LTV in the new vault → sweep the proceeds back to Kamino.
+ *
+ * LOOP mode (no seed): per tour, shift withdrawable collateral to the new
+ * vault, borrow against it, swap back and repay the old debt — the slack is
+ * constant so the debt decreases linearly; the last tour borrows enough to
+ * close the old debt with a max-repay, then a closeout shift moves the
+ * remaining collateral.
+ */
+export function buildSwitchPlan(input: SwitchPlanInput): SwitchPlanResult {
+  const { key, from, to, kaminoUsdg, baselines } = input;
+  const fail = (error: string): SwitchPlanResult => ({
+    mode: "seed",
+    stages: [],
+    tours: 0,
+    debtUsd: 0,
+    colUsd: 0,
+    newLtv: 0,
+    seedNeededUsd: 0,
+    error,
+  });
+  if (from.vaultId === to.vaultId) return fail("source and target vaults are the same");
+  if (from.debtRaw <= 0 || from.colRaw <= 0) return fail("nothing to switch — position is empty");
+  if (!Number.isFinite(from.colPriceUsd) || from.colPriceUsd <= 0) return fail("missing collateral price");
+  if (!Number.isFinite(to.borrowPriceUsd) || to.borrowPriceUsd <= 0) return fail("missing borrow token price");
+
+  const debtUnits = from.debtRaw / 10 ** from.debtDecimals;
+  const debtUsd = debtUnits * from.debtPriceUsd;
+  const colUsd = (from.colRaw / 10 ** from.colDecimals) * from.colPriceUsd;
+  const L = to.collateralFactor - SWITCH_LTV_BUFFER;
+  const Lfrom = from.collateralFactor - SWITCH_LTV_BUFFER;
+  if (L <= 0 || Lfrom <= 0) return fail("collateral factor too low");
+  const ltv = debtUsd / colUsd;
+  if (ltv >= Math.min(L, Lfrom)) {
+    return fail(
+      `position LTV ${(ltv * 100).toFixed(1)}% too high to switch (ceiling ${(Math.min(L, Lfrom) * 100).toFixed(0)}%)`,
+    );
+  }
+  const borrowUnits = (u: number) => u / to.borrowPriceUsd;
+
+  const move = {
+    key,
+    fromVaultId: from.vaultId,
+    fromPositionId: from.positionId,
+    toVaultId: to.vaultId,
+    toPositionId: to.positionId,
+    debtSymbol: from.debtSymbol,
+    newSymbol: to.borrowSymbol,
+  };
+
+  // ---------- SEED mode ----------
+  const seedNeededUsd = debtUsd * SEED_BUFFER;
+  if (kaminoUsdg >= seedNeededUsd) {
+    // borrow on the new vault = same LTV as before (B covers the repaid debt)
+    const bUsd = debtUsd;
+    const bUnits = borrowUnits(bUsd);
+    const newLtv = bUsd / colUsd;
+    if (newLtv > L) return fail(`new LTV ${(newLtv * 100).toFixed(1)}% above ceiling ${(L * 100).toFixed(0)}%`);
+    if (bUnits * 10 ** to.borrowDecimals < to.minimumBorrowing) {
+      return fail(`borrow ${bUnits.toFixed(2)} ${to.borrowSymbol} below the vault minimum`);
+    }
+    if (bUnits * 10 ** to.borrowDecimals > to.borrowable) {
+      return fail(`borrow ${bUnits.toFixed(2)} ${to.borrowSymbol} above available liquidity`);
+    }
+    const stages: PlanStage[] = [
+      {
+        type: "kamino-withdraw",
+        amountUsdg: seedNeededUsd,
+        usdtOut: seedNeededUsd,
+        outMint: from.debtMint,
+        outSymbol: from.debtSymbol,
+        outDecimals: from.debtDecimals,
+        fromVaultId: from.vaultId,
+        fromPositionId: from.positionId,
+        purpose: "switch",
+      },
+    ];
+    if (!isUsdg(from.debtSymbol)) {
+      stages.push({
+        type: "swap-mint",
+        inMint: USD_STABLES.USDG.mint,
+        inSymbol: "USDG",
+        inDecimals: 6,
+        outMint: from.debtMint,
+        outSymbol: from.debtSymbol,
+        outDecimals: from.debtDecimals,
+        amount: seedNeededUsd,
+        purpose: "switch",
+      });
+    }
+    stages.push({ type: "switch-move", ...move, debtUsd, newLtv, purpose: "switch" });
+    // sweep proceeds back to USDG / Kamino
+    if (!isUsdg(to.borrowSymbol)) {
+      stages.push({
+        type: "swap-mint",
+        inMint: to.borrowMint,
+        inSymbol: to.borrowSymbol,
+        inDecimals: to.borrowDecimals,
+        outMint: USD_STABLES.USDG.mint,
+        outSymbol: "USDG",
+        outDecimals: 6,
+        amount: bUsd,
+        baselineRaw: baselines.newTokenRaw,
+        purpose: "switch",
+      });
+    }
+    if (!isUsdg(from.debtSymbol)) {
+      stages.push({
+        type: "swap-mint",
+        inMint: from.debtMint,
+        inSymbol: from.debtSymbol,
+        inDecimals: from.debtDecimals,
+        outMint: USD_STABLES.USDG.mint,
+        outSymbol: "USDG",
+        outDecimals: 6,
+        amount: debtUsd,
+        baselineRaw: baselines.oldTokenRaw,
+        purpose: "switch",
+      });
+    }
+    stages.push({
+      type: "kamino-deposit",
+      amountUsdg: kaminoUsdg,
+      baselineRaw: baselines.usdgRaw,
+      purpose: "switch",
+    });
+    return { mode: "seed", stages, tours: 1, debtUsd, colUsd, newLtv, seedNeededUsd, error: null };
+  }
+
+  // ---------- LOOP mode ----------
+  // work in USD — collateral price cancels out of every ratio
+  let colLeft = colUsd;
+  let debtLeft = debtUsd;
+  // existing target position state (USD)
+  const existColUsd = ((to.existingColRaw ?? 0) / 10 ** from.colDecimals) * from.colPriceUsd;
+  const existDebtUsd = ((to.existingDebtRaw ?? 0) / 10 ** to.borrowDecimals) * to.borrowPriceUsd;
+  let newColUsd = existColUsd;
+  let newDebtUsd = existDebtUsd;
+
+  const stages: PlanStage[] = [];
+  let tours = 0;
+  const DUST = 1; // $1
+  while (debtLeft > DUST) {
+    tours++;
+    if (tours > SWITCH_MAX_TOURS) return fail(`loop needs more than ${SWITCH_MAX_TOURS} tours`);
+    const wUsd = colLeft - debtLeft / Lfrom; // max withdrawable slack this tour (source vault cf)
+    if (wUsd <= DUST) return fail("no withdrawable slack — position LTV too high to loop");
+    const capacityUsd = L * (newColUsd + wUsd) - newDebtUsd;
+    if (capacityUsd <= DUST) return fail("no borrow capacity on the target vault");
+    const final = capacityUsd >= debtLeft * LOOP_FINAL_BUFFER && debtLeft > 0;
+    const bUsd = final ? debtLeft * LOOP_FINAL_BUFFER : capacityUsd;
+    const bUnits = borrowUnits(bUsd);
+    if (bUnits * 10 ** to.borrowDecimals > to.borrowable) {
+      return fail(`borrow ${bUnits.toFixed(2)} ${to.borrowSymbol} above available liquidity`);
+    }
+    if (bUnits * 10 ** to.borrowDecimals < to.minimumBorrowing) {
+      return fail(`tour ${tours} borrow ${bUnits.toFixed(2)} ${to.borrowSymbol} below the vault minimum`);
+    }
+    stages.push({
+      type: "switch-shift",
+      ...move,
+      withdrawUsd: wUsd,
+      borrowUsd: bUsd,
+      final,
+      purpose: "switch",
+    });
+    stages.push({
+      type: "switch-repay",
+      key,
+      vaultId: from.vaultId,
+      positionId: from.positionId,
+      inSymbol: to.borrowSymbol,
+      outSymbol: from.debtSymbol,
+      amountUsd: bUsd,
+      final,
+      purpose: "switch",
+    });
+    newColUsd += wUsd;
+    newDebtUsd += bUsd;
+    colLeft -= wUsd;
+    if (final) {
+      debtLeft = 0;
+    } else {
+      debtLeft -= bUsd; // swap rate ≈ 1 between stables
+    }
+  }
+  // closeout: debt is 0 — move the remaining collateral over, no borrow
+  if (colLeft > DUST) {
+    stages.push({
+      type: "switch-shift",
+      ...move,
+      withdrawUsd: colLeft,
+      borrowUsd: 0,
+      closeout: true,
+      purpose: "switch",
+    });
+  }
+  // sweep dust proceeds back to Kamino USDG
+  if (!isUsdg(to.borrowSymbol)) {
+    stages.push({
+      type: "swap-mint",
+      inMint: to.borrowMint,
+      inSymbol: to.borrowSymbol,
+      inDecimals: to.borrowDecimals,
+      outMint: USD_STABLES.USDG.mint,
+      outSymbol: "USDG",
+      outDecimals: 6,
+      amount: newDebtUsd,
+      baselineRaw: baselines.newTokenRaw,
+      purpose: "switch",
+    });
+  }
+  if (!isUsdg(from.debtSymbol)) {
+    stages.push({
+      type: "swap-mint",
+      inMint: from.debtMint,
+      inSymbol: from.debtSymbol,
+      inDecimals: from.debtDecimals,
+      outMint: USD_STABLES.USDG.mint,
+      outSymbol: "USDG",
+      outDecimals: 6,
+      amount: debtUsd,
+      baselineRaw: baselines.oldTokenRaw,
+      purpose: "switch",
+    });
+  }
+  const kaminoStages = stages.filter(s => s.type === "kamino-deposit" || s.type === "kamino-withdraw").length;
+  if (kaminoStages === 0) {
+    stages.push({
+      type: "kamino-deposit",
+      amountUsdg: 0,
+      baselineRaw: baselines.usdgRaw,
+      purpose: "switch",
+    });
+  }
+  const newLtv = newDebtUsd / Math.max(1e-9, newColUsd + colLeft);
+  return { mode: "loop", stages, tours, debtUsd, colUsd, newLtv, seedNeededUsd, error: null };
+}
+
+/** Volatile-pair slippage choices exposed in Settings (bps). */
 export const SLIPPAGE_BPS_OPTIONS = [1, 5, 10, 30, 50] as const;
 
 /** 1 bp for stablecoin-only pairs; for volatile pairs the requested bps when
@@ -736,101 +1169,4 @@ export function explainSimFailure(err: unknown, logsTail: string[], slippageBps?
     return "Not enough balance in the wallet for this step — nothing was sent. Tap Resume to rebuild it with current balances.";
   }
   return null;
-}
-
-// ---------------------------------------------------------------------------
-// Migration USDT → USDC vaults
-// ---------------------------------------------------------------------------
-
-/** Vault migration map: USDT-debt vault → USDC-debt vault (same risk params, lower rate). */
-export const MIGRATION_VAULTS: Record<RebalanceKey, { fromVault: number; toVault: number }> = {
-  JLP: { fromVault: 50, toVault: 8 },
-  JupSOL: { fromVault: 52, toVault: 13 },
-};
-
-export interface MigrationVaultInput {
-  key: RebalanceKey;
-  /** old-vault position */
-  vaultId: number;
-  positionId: number;
-  supplyRaw: number;
-  supplyDecimals: number;
-  supplyPriceUsd: number;
-  /** current debt in USD (USDT) */
-  debtUsd: number;
-  /** existing empty position id in the target vault, if any (0 = create) */
-  targetPositionId: number;
-}
-
-/**
- * Seed-funded migration plan: the Kamino USDG seed covers the full USDT debt,
- * so collateral moves vault-to-vault without any leverage cycle:
- *
- *   withdraw seed → swap to USDT → repay+withdraw both old vaults (max modes)
- *   → deposit+borrow in the USDC vaults → swap USDC back to USDG → redeposit.
- *
- * The borrow amounts match the repaid debt in USD, preserving leverage exactly.
- * Mid-flight failures are safe: collateral sits in the wallet with zero debt.
- */
-export function buildMigrationPlan(
-  vaults: MigrationVaultInput[],
-  kaminoUsdg: number,
-): RebalancePlan {
-  const plan: RebalancePlan = { positions: [], stages: [], kaminoUsdg, error: null };
-  const fail = (msg: string) => {
-    plan.error = msg;
-    return plan;
-  };
-  const active = vaults.filter(v => v.debtUsd > 1 || v.supplyRaw > 0);
-  if (!active.length) return fail("Aucune position USDT à migrer");
-  const totalDebt = active.reduce((s, v) => s + v.debtUsd, 0);
-  if (!(totalDebt > 1)) return fail("Dette USDT quasi nulle — rien à migrer");
-  // seed must cover the debt plus a small interest/slippage buffer
-  const need = totalDebt * 1.005;
-  if (!Number.isFinite(kaminoUsdg) || kaminoUsdg < need) {
-    return fail(
-      `Seed Kamino insuffisant : ~${need.toFixed(0)} USDG requis, ${(kaminoUsdg || 0).toFixed(0)} disponibles`,
-    );
-  }
-  for (const v of active) {
-    const map = MIGRATION_VAULTS[v.key];
-    if (!map || v.vaultId !== map.fromVault) return fail(`Vault inattendu pour ${v.key} : ${v.vaultId}`);
-  }
-
-  plan.stages.push({
-    type: "kamino-withdraw",
-    amountUsdg: need,
-    usdtOut: need,
-    purpose: "migrate",
-  });
-  plan.stages.push({ type: "swap", pair: "usdg-usdt", mode: "ExactIn", amount: need, purpose: "migrate" });
-  for (const v of active) {
-    const map = MIGRATION_VAULTS[v.key];
-    plan.stages.push({
-      type: "migrate-close",
-      key: v.key,
-      vaultId: v.vaultId,
-      positionId: v.positionId,
-      estRepaidUsdt: v.debtUsd,
-      estCol: v.supplyRaw / 10 ** v.supplyDecimals,
-      purpose: "migrate",
-    });
-    plan.stages.push({
-      type: "migrate-open",
-      key: v.key,
-      vaultId: map.toVault,
-      positionId: v.targetPositionId,
-      borrowUsdc: v.debtUsd,
-      purpose: "migrate",
-    });
-  }
-  plan.stages.push({
-    type: "swap-any",
-    inToken: "usdc",
-    outToken: "usdg",
-    amount: totalDebt,
-    purpose: "migrate",
-  });
-  plan.stages.push({ type: "kamino-deposit", amountUsdg: totalDebt, purpose: "migrate" });
-  return plan;
 }

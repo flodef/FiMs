@@ -11,13 +11,13 @@ import {
   Connection,
   PublicKey,
   Transaction,
+  TransactionInstruction,
   TransactionMessage,
   VersionedTransaction,
   type AddressLookupTableAccount,
-  type TransactionInstruction,
 } from "@solana/web3.js";
 import bs58 from "bs58";
-import { KAMINO_MARKET, LTV_TARGETS, SPEND_CARDS, type SpendCard, WALLET } from "../config.js";
+import { KAMINO_MARKET, LTV_TARGETS, SPEND_CARDS, usdStable, type SpendCard, WALLET } from "../config.js";
 import {
   buildPlan,
   buildRestorePlan,
@@ -34,9 +34,6 @@ import {
   type RestoreTarget,
   type RestoreToken,
   type RestoreVaultInput,
-  buildMigrationPlan,
-  MIGRATION_VAULTS,
-  type MigrationVaultInput,
 } from "./plan.js";
 
 export const USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
@@ -71,6 +68,9 @@ const jupKey = () => {
 
 export interface LendPosition extends PlanPositionInput {
   borrowRaw: number;
+  debtMint: string;
+  debtSymbol: string;
+  debtDecimals: number;
 }
 
 export async function fetchLendPositions(): Promise<LendPosition[]> {
@@ -88,7 +88,8 @@ export async function fetchLendPositions(): Promise<LendPosition[]> {
     const borrow = vault.borrowToken ?? {};
     const sym = String(supply.symbol ?? "");
     if (sym !== "JLP" && sym !== "JupSOL") continue;
-    if (String(borrow.symbol ?? "") !== "USDT") continue;
+    const stable = usdStable(String(borrow.symbol ?? ""));
+    if (!stable) continue;
     const borrowRaw = Number(pos.borrow ?? 0);
     if (!(borrowRaw > 0)) continue;
     const supplyAmount = Number(pos.supply ?? 0) / 10 ** Number(supply.decimals ?? 6);
@@ -106,6 +107,9 @@ export async function fetchLendPositions(): Promise<LendPosition[]> {
       debtPriceUsd: Number(borrow.price ?? 1),
       target: LTV_TARGETS[sym] ?? 0,
       borrowRaw,
+      debtMint: String(borrow.address ?? stable.mint),
+      debtSymbol: stable.symbol,
+      debtDecimals: Number(borrow.decimals ?? stable.decimals),
     });
   }
   return out;
@@ -410,10 +414,16 @@ const isInsufficientFunds = (sim: UsdtPostSim): boolean => {
  * Only runs when the distributed repay total equals `availableRaw` (wallet
  * USDT is the limiting factor); capped repays keep the plain build.
  */
-export async function buildLendTxFitted(ops: LendBuildOp[], availableRaw?: number): Promise<LendTxResult[]> {
+export async function buildLendTxFitted(
+  ops: LendBuildOp[],
+  availableRaw?: number,
+  debtMint: string = USDT_MINT,
+): Promise<LendTxResult[]> {
   const repayIdx = ops.map((o, i) => (opRaw(o) < 0 ? i : -1)).filter(i => i >= 0);
   const repaySum = -repayIdx.reduce((s, i) => s + opRaw(ops[i]), 0);
-  if (availableRaw == null || !repayIdx.length || repaySum !== Math.floor(availableRaw)) {
+  // the exact-fit loop reads the USDT ATA post-state — USDT-only optimization;
+  // other stables (incl. Token-2022 USDGO) take the plain build, dust and all
+  if (debtMint !== USDT_MINT || availableRaw == null || !repayIdx.length || repaySum !== Math.floor(availableRaw)) {
     return buildLendTx(ops);
   }
 
@@ -492,6 +502,7 @@ export async function jupQuote(
   amount: number,
   swapMode: "ExactIn" | "ExactOut",
   slippageBps = 1,
+  maxAccounts?: number,
 ): Promise<SwapQuote> {
   const qs = new URLSearchParams({
     inputMint,
@@ -500,6 +511,7 @@ export async function jupQuote(
     swapMode,
     slippageBps: String(slippageBps),
   });
+  if (maxAccounts != null) qs.set("maxAccounts", String(maxAccounts));
   // Jupiter rate-limits bursts (restore sizing fires several quotes in a row)
   let res: Response | null = null;
   let lastErr = "";
@@ -531,10 +543,16 @@ export async function jupQuote(
  * ExactIn probe instead: quote ~usdtOut USDG→USDT, derive the rate, add 0.01%.
  */
 export async function sizeUsdgForUsdt(usdtOut: number): Promise<{ usdg: number; rate: number }> {
-  const probe = await jupQuote(USDG_MINT, USDT_MINT, Math.max(1, Math.round(usdtOut * 1e6)), "ExactIn");
-  const rate = probe.outAmount / probe.inAmount; // USDT raw per USDG raw
+  return sizeUsdgForToken(USDT_MINT, usdtOut);
+}
+
+/** USDG input needed for `targetOut` units of any token — ExactIn probe sizing
+ *  (Jupiter has no ExactOut routes for USDG pairs). Same-decimals stables only. */
+export async function sizeUsdgForToken(outMint: string, targetOut: number): Promise<{ usdg: number; rate: number }> {
+  const probe = await jupQuote(USDG_MINT, outMint, Math.max(1, Math.round(targetOut * 1e6)), "ExactIn");
+  const rate = probe.outAmount / probe.inAmount; // target raw per USDG raw
   if (!(rate > 0)) throw new Error("jup quote: zero rate");
-  const usdgRaw = Math.ceil((usdtOut * 1e6 * 1.0001) / rate);
+  const usdgRaw = Math.ceil((targetOut * 1e6 * 1.0001) / rate);
   return { usdg: usdgRaw / 1e6, rate };
 }
 
@@ -799,6 +817,9 @@ export interface LendVaultPosition extends RestoreVaultInput {
   /** collateral held, raw supply-token units */
   supplyRaw: number;
   supplyDecimals: number;
+  debtMint: string;
+  debtSymbol: string;
+  debtDecimals: number;
 }
 
 /** Like fetchLendPositions but keeps positions with any collateral (debt may be 0)
@@ -823,7 +844,8 @@ export async function fetchLendVaultPositions(): Promise<LendVaultPosition[]> {
     const borrow = vault.borrowToken ?? {};
     const sym = String(supply.symbol ?? "");
     if (sym !== "JLP" && sym !== "JupSOL") continue;
-    if (String(borrow.symbol ?? "") !== "USDT") continue;
+    const stable = usdStable(String(borrow.symbol ?? ""));
+    if (!stable) continue;
     const supplyRaw = Number(pos.supply ?? 0);
     if (!(supplyRaw > 0)) continue;
     const supplyDecimals = Number(supply.decimals ?? 6);
@@ -846,6 +868,9 @@ export async function fetchLendVaultPositions(): Promise<LendVaultPosition[]> {
       liqThreshold: Number(vault.liquidationThreshold ?? 0) / 1000,
       collateralFactor: Number(vault.collateralFactor ?? 0) / 1000 || undefined,
       target: LTV_TARGETS[sym] ?? 0,
+      debtMint: String(borrow.address ?? stable.mint),
+      debtSymbol: stable.symbol,
+      debtDecimals: Number(borrow.decimals ?? stable.decimals),
     });
   }
   return out;
@@ -1029,67 +1054,16 @@ export async function buildEarnWithdrawTx(amountRaw: number): Promise<LendTxResu
   return tx;
 }
 
-// ---------------------------------------------------------------------------
-// Migration USDT → USDC vaults
-// ---------------------------------------------------------------------------
-
-/**
- * Close-out operate for one migration leg: repay the entire debt
- * (`debtAmountMode: "max"`) and withdraw the entire collateral
- * (`colAmountMode: "max"`) in a single operate — the MIN_I128 sentinels settle
- * exact amounts at execution, so interest accrued since the build is covered.
- */
-export async function buildMigrateCloseTx(op: { vaultId: number; positionId: number }): Promise<LendTxResult> {
-  const connection = rpc();
-  const res = await getOperateIx({
-    vaultId: op.vaultId,
-    positionId: op.positionId,
-    colAmount: new BN(0),
-    debtAmount: new BN(0),
-    colAmountMode: "max",
-    debtAmountMode: "max",
-    connection,
-    signer: WALLET_PUB,
-    market: "main",
-    includeATASetup: true,
-  });
-  if (!res.ixs.length) throw new Error("migrate close: no instructions");
-  const tx = await finalizeTx(connection, [...res.ixs], [...res.addressLookupTableAccounts]);
-  if (tx.size > MAX_TX_BYTES) throw new Error(`migrate close tx too large (${tx.size} B)`);
-  return tx;
-}
-
-/**
- * Open operate for one migration leg: deposit `colRaw` collateral and borrow
- * `borrowRawUsdc` in a single operate. `positionId` 0 initialises a fresh
- * position in the target vault (the SDK prepends the init instruction).
- */
-export async function buildMigrateOpenTx(op: {
-  vaultId: number;
-  positionId: number;
-  colRaw: number;
-  borrowRawUsdc: number;
-}): Promise<LendTxResult> {
-  const connection = rpc();
-  const res = await getOperateIx({
-    vaultId: op.vaultId,
-    positionId: op.positionId,
-    colAmount: new BN(Math.round(op.colRaw)),
-    debtAmount: new BN(Math.round(op.borrowRawUsdc)),
-    connection,
-    signer: WALLET_PUB,
-    market: "main",
-    includeATASetup: true,
-  });
-  if (!res.ixs.length) throw new Error("migrate open: no instructions");
-  const tx = await finalizeTx(connection, [...res.ixs], [...res.addressLookupTableAccounts]);
-  if (tx.size > MAX_TX_BYTES) throw new Error(`migrate open tx too large (${tx.size} B)`);
-  return tx;
-}
-
 /** Every position the wallet holds in any Jupiter Lend vault (raw API rows). */
 export async function fetchAllLendPositions(): Promise<
-  { vaultId: number; positionId: number; supplyRaw: number; borrowRaw: number; supplySymbol: string; borrowSymbol: string }[]
+  {
+    vaultId: number;
+    positionId: number;
+    supplyRaw: number;
+    borrowRaw: number;
+    supplySymbol: string;
+    borrowSymbol: string;
+  }[]
 > {
   const res = await fetch(`${JUP_LEND_API}/borrow/positions?users=${WALLET}`, {
     headers: { "x-api-key": jupKey() },
@@ -1108,28 +1082,275 @@ export async function fetchAllLendPositions(): Promise<
   }));
 }
 
-/** Build the migration plan from live positions + Kamino seed. */
-export async function getMigrationPlan(): Promise<RebalancePlan> {
-  const [vaults, kamino, allPositions] = await Promise.all([
-    fetchLendVaultPositions(),
-    fetchKaminoUsdg(),
-    fetchAllLendPositions(),
-  ]);
-  const inputs: MigrationVaultInput[] = [];
-  for (const key of ["JLP", "JupSOL"] as const) {
-    const v = vaults.find(x => x.key === key && x.vaultId === MIGRATION_VAULTS[key].fromVault);
-    if (!v) continue;
-    const target = allPositions.find(p => p.vaultId === MIGRATION_VAULTS[key].toVault);
-    inputs.push({
-      key,
-      vaultId: v.vaultId,
-      positionId: v.positionId,
-      supplyRaw: v.supplyRaw,
-      supplyDecimals: v.supplyDecimals,
-      supplyPriceUsd: v.supplyPriceUsd,
-      debtUsd: v.debt * v.debtPriceUsd,
-      targetPositionId: target?.positionId ?? 0,
-    });
+// ---------------------------------------------------------------------------
+// Counterparty switch — shared helpers
+// ---------------------------------------------------------------------------
+
+interface JupIxJson {
+  programId: string;
+  accounts: { pubkey: string; isSigner: boolean; isWritable: boolean }[];
+  data: string;
+}
+
+const ixFromJson = (ix: JupIxJson): TransactionInstruction =>
+  new TransactionInstruction({
+    programId: new PublicKey(ix.programId),
+    keys: ix.accounts.map(a => ({ pubkey: new PublicKey(a.pubkey), isSigner: a.isSigner, isWritable: a.isWritable })),
+    data: Buffer.from(ix.data, "base64"),
+  });
+
+/** POST /swap-instructions — raw instructions + ALT addresses, minus Jupiter's compute-budget ixs. */
+// ---------- counterparty switch tx builders ----------
+
+export interface SwitchMoveInput {
+  fromVaultId: number;
+  fromPositionId: number;
+  toVaultId: number;
+  /** 0 = create the position inside the tx */
+  toPositionId: number;
+  /** full collateral of the old position, raw supply-token units */
+  colRaw: number;
+  /** borrow B in the new vault, raw borrow-token units */
+  borrowRaw: number;
+}
+
+/**
+ * Seed-mode move — ONE tx: old vault repay max + withdraw max, then new vault
+ * deposit the full collateral + borrow B (LTV preserved). Composition validated
+ * by the flashloan spike: the same operate pair executes within account/size caps.
+ */
+export async function buildSwitchMoveTx(op: SwitchMoveInput): Promise<LendTxResult> {
+  const connection = rpc();
+  const close = await getOperateIx({
+    vaultId: op.fromVaultId,
+    positionId: op.fromPositionId,
+    colAmount: new BN(0),
+    debtAmount: new BN(0),
+    colAmountMode: "max",
+    debtAmountMode: "max",
+    connection,
+    signer: WALLET_PUB,
+    market: "main",
+    includeATASetup: true,
+  });
+  const open = await getOperateIx({
+    vaultId: op.toVaultId,
+    positionId: op.toPositionId,
+    colAmount: new BN(Math.round(op.colRaw)),
+    debtAmount: new BN(Math.round(op.borrowRaw)),
+    connection,
+    signer: WALLET_PUB,
+    market: "main",
+    includeATASetup: true,
+  });
+  const altMap = new Map<string, AddressLookupTableAccount>();
+  for (const a of [...close.addressLookupTableAccounts, ...open.addressLookupTableAccounts]) {
+    altMap.set(a.key.toBase58(), a);
   }
-  return buildMigrationPlan(inputs, kamino.amount);
+  const result = await finalizeTx(connection, [...close.ixs, ...open.ixs], [...altMap.values()]);
+  if (result.size > MAX_TX_BYTES) throw new Error(`switch-move tx too big: ${result.size} bytes`);
+  return result;
+}
+
+export interface SwitchShiftInput {
+  fromVaultId: number;
+  fromPositionId: number;
+  toVaultId: number;
+  toPositionId: number;
+  /** collateral to move this tour, raw supply-token units */
+  withdrawColRaw: number;
+  /** borrow on the new vault, raw borrow-token units — 0 for the closeout shift */
+  borrowRaw: number;
+  /** closeout: withdraw everything (max mode), no borrow */
+  closeout?: boolean;
+}
+
+/** Loop-mode shift — ONE tx: withdraw collateral from the old vault, deposit it
+ *  in the new vault and borrow against it (nothing repaid yet). */
+export async function buildSwitchShiftTx(op: SwitchShiftInput): Promise<LendTxResult> {
+  const connection = rpc();
+  const withdraw = await getOperateIx({
+    vaultId: op.fromVaultId,
+    positionId: op.fromPositionId,
+    colAmount: op.closeout ? new BN(0) : new BN(-Math.round(op.withdrawColRaw)),
+    debtAmount: new BN(0),
+    colAmountMode: op.closeout ? "max" : undefined,
+    connection,
+    signer: WALLET_PUB,
+    market: "main",
+    includeATASetup: true,
+  });
+  const deposit = await getOperateIx({
+    vaultId: op.toVaultId,
+    positionId: op.toPositionId,
+    colAmount: new BN(Math.round(op.withdrawColRaw)),
+    debtAmount: new BN(Math.round(op.borrowRaw)),
+    connection,
+    signer: WALLET_PUB,
+    market: "main",
+    includeATASetup: true,
+  });
+  const altMap = new Map<string, AddressLookupTableAccount>();
+  for (const a of [...withdraw.addressLookupTableAccounts, ...deposit.addressLookupTableAccounts]) {
+    altMap.set(a.key.toBase58(), a);
+  }
+  const result = await finalizeTx(connection, [...withdraw.ixs, ...deposit.ixs], [...altMap.values()]);
+  if (result.size > MAX_TX_BYTES) throw new Error(`switch-shift tx too big: ${result.size} bytes`);
+  return result;
+}
+
+export interface SwitchRepayInput {
+  vaultId: number;
+  positionId: number;
+  inMint: string;
+  outMint: string;
+  /** ExactIn swap input, raw in-token units (the borrowed amount round-trip) */
+  inAmountRaw: number;
+  slippageBps?: number;
+  /** exact repay in raw out-token units — the swap's otherAmountThreshold (non-final) */
+  repayRaw?: number;
+  /** final tour: repay max-mode, closes the old debt exactly */
+  final?: boolean;
+}
+
+/**
+ * Loop-mode repay — Jupiter swap new→old ExactIn + old-vault repay of the
+ * guaranteed output in ONE tx when it fits; split into [swap, repay] otherwise
+ * (the repay then covers the exact same threshold, present in the wallet).
+ */
+export async function buildSwitchRepayTx(op: SwitchRepayInput): Promise<LendTxResult[]> {
+  const connection = rpc();
+  const bps = op.slippageBps ?? 10;
+  // thin books (USDGO) route only through multi-leg venues incompatible with a
+  // tight maxAccounts cap — 20 keeps the tx lean, 40 still fits the lock budget
+  // alongside the repay operate, uncapped is the last resort (auto-split below)
+  let quote: SwapQuote | null = null;
+  for (const cap of [20, 40, undefined] as (number | undefined)[]) {
+    try {
+      quote = await jupQuote(op.inMint, op.outMint, Math.round(op.inAmountRaw), "ExactIn", bps, cap);
+      break;
+    } catch (e) {
+      if (!/NO_ROUTES_FOUND|No routes/i.test(String((e as any)?.message ?? e))) throw e;
+    }
+  }
+  if (!quote) throw new Error("switch-repay: no swap route");
+  const swap = await jupSwapInstructions(quote);
+  const minOutRaw = Number((quote.raw as any)?.otherAmountThreshold ?? quote.outAmount);
+
+  const repayParams = {
+    vaultId: op.vaultId,
+    positionId: op.positionId,
+    connection,
+    signer: WALLET_PUB,
+    market: "main" as const,
+    includeATASetup: true,
+  };
+  const repayIx = async () =>
+    op.final
+      ? getOperateIx({
+          ...repayParams,
+          colAmount: new BN(0),
+          debtAmount: new BN(0),
+          debtAmountMode: "max",
+        })
+      : getOperateIx({
+          ...repayParams,
+          colAmount: new BN(0),
+          debtAmount: new BN(-Math.round(op.repayRaw ?? minOutRaw)),
+        });
+
+  const repay = await repayIx();
+  const altMap = new Map<string, AddressLookupTableAccount>();
+  for (const a of repay.addressLookupTableAccounts) altMap.set(a.key.toBase58(), a);
+  for (const addr of swap.altAddresses) {
+    if (altMap.has(addr)) continue;
+    const acc = await connection.getAddressLookupTable(new PublicKey(addr)).catch(() => null);
+    if (acc?.value) altMap.set(addr, acc.value);
+  }
+  const alts = [...altMap.values()];
+  const combined = await finalizeTx(connection, [...swap.instructions, ...repay.ixs], alts);
+  if (combined.size <= MAX_TX_BYTES) {
+    // bytes fitting isn't enough — the runtime lock budget (64 accounts) can
+    // still blow up on multi-leg routes: probe-sim and split when it does
+    let lockFail = false;
+    try {
+      const probe = deserializeTx(combined.txB64);
+      const res = await connection.simulateTransaction(probe, { sigVerify: false, replaceRecentBlockhash: true });
+      lockFail = JSON.stringify(res.value.err ?? "").includes("TooManyAccountLocks");
+    } catch {
+      /* keep the combined tx — simulateOrFail reports anything real */
+    }
+    if (!lockFail) return [{ ...combined, split: false }];
+  }
+
+  // too big — split: swap alone, then the repay of the exact threshold
+  const swapOnly = await finalizeTx(connection, swap.instructions, alts);
+  if (swapOnly.size > MAX_TX_BYTES) throw new Error(`switch-repay swap tx too big: ${swapOnly.size} bytes`);
+  const repayOnly = await finalizeTx(connection, repay.ixs, repay.addressLookupTableAccounts);
+  if (repayOnly.size > MAX_TX_BYTES) throw new Error(`switch-repay repay tx too big: ${repayOnly.size} bytes`);
+  return [
+    { ...swapOnly, split: true },
+    { ...repayOnly, split: true },
+  ];
+}
+
+export async function jupSwapInstructions(quote: SwapQuote): Promise<{
+  instructions: TransactionInstruction[];
+  altAddresses: string[];
+}> {
+  const res = await fetch(`${JUP_SWAP_API}/swap-instructions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": jupKey() },
+    body: JSON.stringify({
+      quoteResponse: quote.raw,
+      userPublicKey: WALLET,
+      dynamicComputeUnitLimit: true,
+    }),
+    signal: AbortSignal.timeout(FETCH_MS),
+  });
+  if (!res.ok) throw new Error(`jup swap-instructions → HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const body: any = await res.json();
+  if (!body.swapInstruction) throw new Error("jup swap-instructions: no swapInstruction in response");
+  const instructions: TransactionInstruction[] = [];
+  for (const ix of body.setupInstructions ?? []) instructions.push(ixFromJson(ix));
+  for (const ix of body.otherInstructions ?? []) instructions.push(ixFromJson(ix));
+  instructions.push(ixFromJson(body.swapInstruction));
+  if (body.cleanupInstruction) instructions.push(ixFromJson(body.cleanupInstruction));
+  return { instructions, altAddresses: body.addressLookupTableAddresses ?? [] };
+}
+
+interface LendVaultMeta {
+  id: number;
+  supplyToken: { address: string; symbol: string; decimals: number; price: number };
+  borrowToken: { address: string; symbol: string; decimals: number; price: number };
+  collateralFactor: number; // per-mille
+  minimumBorrowing: number; // raw
+  borrowable: number; // raw
+  borrowRate: number; // bps
+}
+
+export async function fetchLendVaultMeta(): Promise<LendVaultMeta[]> {
+  const res = await fetch(`${JUP_LEND_API}/borrow/vaults`, { signal: AbortSignal.timeout(FETCH_MS) });
+  if (!res.ok) throw new Error(`jupiter lend vaults → HTTP ${res.status}`);
+  const data: any = await res.json();
+  const list: any[] = Array.isArray(data) ? data : (data?.vaults ?? data?.data ?? []);
+  return list.map(v => ({
+    id: Number(v.id),
+    supplyToken: {
+      address: String(v.supplyToken?.address ?? ""),
+      symbol: String(v.supplyToken?.symbol ?? ""),
+      decimals: Number(v.supplyToken?.decimals ?? 6),
+      price: Number(v.supplyToken?.price ?? 0),
+    },
+    borrowToken: {
+      address: String(v.borrowToken?.address ?? ""),
+      symbol: String(v.borrowToken?.symbol ?? ""),
+      decimals: Number(v.borrowToken?.decimals ?? 6),
+      price: Number(v.borrowToken?.price ?? 1),
+    },
+    collateralFactor: Number(v.collateralFactor ?? 0),
+    minimumBorrowing: Number(v.minimumBorrowing ?? 0),
+    borrowable: Number(v.borrowable ?? 0),
+    borrowRate: Number(v.borrowRate ?? 0),
+  }));
 }

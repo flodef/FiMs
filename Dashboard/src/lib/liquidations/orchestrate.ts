@@ -13,7 +13,7 @@ import {
 import { resolveTicks, scanOperates, scanTickLiquidations } from "./scan.js";
 import { kvRead, kvWriteDurable } from "../storage.js";
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 /** Vaults the user carries debt in — scan targets. Collateral decimals + penalty bps + debt mint. */
 export const SCAN_VAULTS: Record<
@@ -108,7 +108,7 @@ export function filterOccupied(
     if (sorted[i].tick == null) continue;
     intervals.push({ tick: sorted[i].tick as number, start: sorted[i].time, end: sorted[i + 1]?.time ?? Infinity });
   }
-  return liqs.filter((l) => {
+  return liqs.filter(l => {
     let cur: number | null = null;
     for (const iv of intervals) if (l.time >= iv.start && l.time < iv.end) cur = iv.tick;
     return cur != null && l.hitTicks.includes(cur);
@@ -167,18 +167,24 @@ export async function runScan(
   const tickWatermarks: Record<string, string> = { ...(prior?.tickWatermarks ?? {}) };
 
   // collect all tick addrs across active positions first — one scan per vault
-  const active: { vaultId: number; cfg: (typeof SCAN_VAULTS)[number]; apiPos: ApiPosition; flow: NonNullable<ReturnType<typeof flows.get>> }[] = [];
+  const active: {
+    vaultId: number;
+    cfg: (typeof SCAN_VAULTS)[number];
+    apiPos: ApiPosition;
+    flow: NonNullable<ReturnType<typeof flows.get>>;
+  }[] = [];
   for (const [vaultIdStr, cfg] of Object.entries(SCAN_VAULTS)) {
     const vaultId = Number(vaultIdStr);
-    const apiPos = apiPositions.find((p) => p.vaultId === vaultId && Number(p.borrow) > 0)
-      ?? apiPositions.find((p) => p.vaultId === vaultId && Number(p.supply) > 0);
+    const apiPos =
+      apiPositions.find(p => p.vaultId === vaultId && Number(p.borrow) > 0) ??
+      apiPositions.find(p => p.vaultId === vaultId && Number(p.supply) > 0);
     if (!apiPos) continue;
     const flow = flows.get(`${vaultId}/${apiPos.id}`);
     if (!flow) continue;
     active.push({ vaultId, cfg, apiPos, flow });
   }
   for (const { vaultId, cfg, flow } of active) {
-    const tickAddrs = flow.tickPath.map((t) => ({ addr: t.addr, tick: t.tick, vaultId }));
+    const tickAddrs = flow.tickPath.map(t => ({ addr: t.addr, tick: t.tick, vaultId }));
     const { liquidations: newLiqs, newestSigs } = await scanTickLiquidations(
       tickAddrs,
       cfg.debtMint,
@@ -197,11 +203,11 @@ export async function runScan(
     const exactTotal = Math.max(0, flow.netCol - currentSupply);
     // zero-flow entries are failed liquidator spam (scan now skips them, but
     // older artifacts may carry them) — they cannot be real absorptions
-    const vaultLiqs = liquidations.filter((l) => l.vaultId === vaultId && (l.totalDebt > 0 || l.totalCol > 0));
+    const vaultLiqs = liquidations.filter(l => l.vaultId === vaultId && (l.totalDebt > 0 || l.totalCol > 0));
     const occupied = filterOccupied(flow.ops, vaultLiqs);
     const attributed = attributeLiquidations(flow, occupied, exactTotal);
     const clusters = clusterEvents(attributed);
-    const events: LiquidationRow[] = clusters.map((cluster) => {
+    const events: LiquidationRow[] = clusters.map(cluster => {
       const colLost = cluster.reduce((s, e) => s + e.colLost, 0) / 10 ** cfg.colDecimals;
       const debtRepaid = cluster.reduce((s, e) => s + e.debtRepaid, 0) / 1e6;
       return {
@@ -216,7 +222,7 @@ export async function runScan(
     });
     // dust events (rounding artifacts of the proportional split, or liquidations
     // that barely grazed the position) carry no information — hide them
-    const visible = events.filter((e) => e.costUsd >= 0.5 || e.colLost >= 0.01);
+    const visible = events.filter(e => e.costUsd >= 0.5 || e.colLost >= 0.01);
     positions.push({
       vaultId,
       nftId: apiPos.id,

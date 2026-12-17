@@ -46,6 +46,23 @@ export const WALLET_ROWS: { underlying: string; token: string; mint: string }[] 
   { underlying: "FIMS", token: "ZEC", mint: "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS" },
 ];
 
+/** USD-stable borrow tokens allowed on Jupiter Lend vaults (symbol → mint/decimals).
+ *  Matching on borrowToken.symbol is case-insensitive via usdStable(). */
+export const USD_STABLES: Record<string, { mint: string; decimals: number }> = {
+  USDT: { mint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", decimals: 6 },
+  USDC: { mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", decimals: 6 },
+  USDG: { mint: "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH", decimals: 6 },
+  USDS: { mint: "USDSwr9ApdHk5bvJKMjzff41FfuX8bSxdKcR81vTwcA", decimals: 6 },
+  JupUSD: { mint: "JuprjznTrTSp2UFa3ZBUFgwdAmtZCq4MQCwysN55USD", decimals: 6 },
+  USDGO: { mint: "72puLt71H93Z9CzHuBRTwFpL4TG3WZUhnoCC7p8gxigu", decimals: 6 },
+  PYUSD: { mint: "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo", decimals: 6 },
+};
+/** Case-insensitive USD-stable lookup — null when the symbol isn't an allowed stable. */
+export const usdStable = (symbol: string): { symbol: string; mint: string; decimals: number } | null => {
+  const key = Object.keys(USD_STABLES).find(k => k.toLowerCase() === symbol.toLowerCase());
+  return key ? { symbol: key, ...USD_STABLES[key] } : null;
+};
+
 /** Jupiter stake program — staked-JUP positions (getStakedJup equivalent). */
 export const JUP_STAKE_PROGRAM = "voTpe3tHQ7AjQHMapgSue2HJFAh2cGsdokqN3XqmVSj";
 

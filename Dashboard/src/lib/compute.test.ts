@@ -562,3 +562,51 @@ describe("live wallet total (LIVE-SPEC)", () => {
     expect(upTok.fims.fimsToken).toBeCloseTo(base.fims.fimsToken + d * i14, 6);
   });
 });
+
+describe("generalized stable debt rows", () => {
+  // a USDC/USDGO debt row must aggregate exactly like the USDT one (rows 11/14 + FiMs USD)
+  const withDebtToken = (symbol: string): Inputs => {
+    const base = walletInputs();
+    return {
+      ...base,
+      positions: base.positions.map(p => (p.token === "USDT JLP" ? { ...p, token: `${symbol} JLP`, apy: -0.08 } : p)),
+    };
+  };
+
+  test("USDC JLP debt row counted identically to USDT JLP", () => {
+    const usdt = computeDashboard(walletInputs(), now);
+    const usdc = computeDashboard(withDebtToken("USDC"), now);
+    expect(usdc.cells.B11).toBeCloseTo(usdt.cells.B11 as number, 9);
+    expect(usdc.cells.B16).toBeCloseTo(usdt.cells.B16 as number, 9);
+    expect(usdc.fims.total).toBeCloseTo(usdt.fims.total, 9);
+  });
+
+  test("USDGO JLP debt row counted identically (no leak into the USDG reserve side)", () => {
+    const usdt = computeDashboard(walletInputs(), now);
+    const usdgo = computeDashboard(withDebtToken("USDGO"), now);
+    expect(usdgo.cells.B11).toBeCloseTo(usdt.cells.B11 as number, 9);
+    expect(usdgo.cells.B16).toBeCloseTo(usdt.cells.B16 as number, 9);
+    expect(usdgo.fims.total).toBeCloseTo(usdt.fims.total, 9);
+  });
+
+  test("USDG JLP debt row is debt, not reserve — B16 identical to USDT JLP", () => {
+    const usdt = computeDashboard(walletInputs(), now);
+    const usdg = computeDashboard(withDebtToken("USDG"), now);
+    expect(usdg.cells.B16).toBeCloseTo(usdt.cells.B16 as number, 9);
+    expect(usdg.cells.B11).toBeCloseTo(usdt.cells.B11 as number, 9);
+    expect(usdg.fims.total).toBeCloseTo(usdt.fims.total, 9);
+  });
+
+  test("two coexisting debt vaults on the same collateral sum in row 11", () => {
+    const base = walletInputs();
+    const both: Inputs = {
+      ...base,
+      positions: [...base.positions, { source: "Jupiter Borrow", token: "USDC JLP", amount: 100, apy: -0.05 }],
+    };
+    const r1 = computeDashboard(base, now);
+    const r2 = computeDashboard(both, now);
+    expect((r2.cells.B11 as number) - (r1.cells.B11 as number)).toBeCloseTo(100, 9);
+    // and the FiMs USD reserve reflects the extra stable debt
+    expect((r2.cells.B16 as number) - (r1.cells.B16 as number)).toBeCloseTo(-100, 9);
+  });
+});

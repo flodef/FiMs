@@ -346,6 +346,11 @@ export function useStageRunner(opts: {
           setStage(i, { status: "failed", error: String(e?.message ?? e) });
           return;
         }
+        // sweep-type stages can be skipped server-side when there's nothing left to do
+        if (built?.skip === true) {
+          setStage(i, { status: "confirmed", pendingTx: undefined });
+          continue;
+        }
         const txs: { tx: string; size: number; split?: boolean; quote?: unknown; simulation: any }[] = built?.txs ?? [];
         if (!txs.length || txs.some(t => typeof t?.tx !== "string")) {
           setStage(i, { status: "failed", error: "server returned no transaction" });

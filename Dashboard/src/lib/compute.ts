@@ -1,6 +1,7 @@
 import { DEFAULT_OFFCHAIN } from "./offchain.js";
-import { WALLET_ROWS } from "./config.js";
 import {
+  WALLET_ROWS,
+  usdStable,
   ALERT_LTV_BUFFER,
   DANGER_RATIO,
   JUP_STAKED,
@@ -167,6 +168,26 @@ export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
 
   const positions = inputs.positions ?? [];
   const findPos = (token: string) => positions.find(p => eq(p.token, token));
+  // Jupiter Borrow debt rows are emitted as `<borrowSymbol> <supplySymbol>` — aggregate
+  // every allowlisted USD-stable debt row over the given collateral (sum, in case
+  // several debt vaults coexist for the same collateral); apy is amount-weighted.
+  const debtRowsFor = (collateral: string) =>
+    positions.filter(p => {
+      const parts = p.token.split(" ");
+      return parts.length === 2 && usdStable(parts[0]) != null && eq(parts[1], collateral);
+    });
+  const debtAmountFor = (collateral: string): number | null => {
+    const rows = debtRowsFor(collateral);
+    if (!rows.length) return null;
+    return rows.reduce((s, p) => s + p.amount, 0);
+  };
+  const debtApyFor = (collateral: string): number | null => {
+    const rows = debtRowsFor(collateral);
+    if (!rows.length) return null;
+    const tot = rows.reduce((s, p) => s + Math.abs(p.amount), 0);
+    if (tot <= 0) return rows[0].apy ?? null;
+    return rows.reduce((s, p) => s + (p.apy ?? 0) * Math.abs(p.amount), 0) / tot;
+  };
   const posField = <K extends "amount" | "apy" | "liqThreshold" | "ltv">(token: string, k: K): number | null => {
     const p = findPos(token);
     const v = p?.[k];
@@ -254,7 +275,7 @@ export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
       liqThreshold: posField("JLP", "liqThreshold"),
     },
     { row: 10, label: "JLP", ...fromPos("JLP"), kind: "row" },
-    { row: 11, label: "USDT JLP", ...fromPos("USDT JLP"), kind: "debt" },
+    { row: 11, label: "USDT JLP", amount: debtAmountFor("JLP"), apy: debtApyFor("JLP"), kind: "debt" },
     {
       row: 12,
       label: "JupSOL Jupiter",
@@ -266,7 +287,7 @@ export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
       liqThreshold: posField("JupSOL", "liqThreshold"),
     },
     { row: 13, label: "JupSOL", ...fromPos("JupSOL"), kind: "row" },
-    { row: 14, label: "USDT JupSOL", ...fromPos("USDT JupSOL"), kind: "debt" },
+    { row: 14, label: "USDT JupSOL", amount: debtAmountFor("JupSOL"), apy: debtApyFor("JupSOL"), kind: "debt" },
   ];
   for (const r of strat) {
     set(`B${r.row}`, r.amount);
@@ -338,8 +359,24 @@ export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
     .filter(r => r.row >= 6 && r.row <= 14 && starts(r.label, "EURC"))
     .reduce((s, r) => s + (r.amount ?? 0), 0);
   const B15 = c15 * I.I15;
-  const usdG = positions.filter(p => starts(p.token, "USDG")).reduce((s, p) => s + p.amount, 0);
-  const usdT = positions.filter(p => starts(p.token, "USDT")).reduce((s, p) => s + p.amount, 0);
+  // stable debt: legacy USDT rows (whatever they are) + any allowlisted stable
+  // debt row on the JLP/JupSOL collaterals (negative apy marks a borrow)
+  const isStableDebtRow = (t: string, apy: number | undefined) => {
+    const parts = t.split(" ");
+    return (
+      parts.length === 2 &&
+      usdStable(parts[0]) != null &&
+      (eq(parts[1], "JLP") || eq(parts[1], "JupSOL")) &&
+      (apy ?? 0) < 0
+    );
+  };
+  // USDG reserve side — a "USDG JLP" debt row is debt (usdT), never reserve
+  const usdG = positions
+    .filter(p => eq(firstWord(p.token), "USDG") && !isStableDebtRow(p.token, p.apy))
+    .reduce((s, p) => s + p.amount, 0);
+  const usdT = positions
+    .filter(p => starts(p.token, "USDT") || isStableDebtRow(p.token, p.apy))
+    .reduce((s, p) => s + p.amount, 0);
   const B16 = usdG - usdT;
   const C16 = B16 * I.I15;
 

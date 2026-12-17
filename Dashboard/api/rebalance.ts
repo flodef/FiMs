@@ -5,6 +5,8 @@ import {
   restorePlanAction,
   sendAction,
   statusAction,
+  switchOptionsAction,
+  switchPlanAction,
   topupPlanAction,
 } from "../src/lib/rebalance/server.js";
 import type { PlanStage, RestoreSource, RestoreTarget } from "../src/lib/rebalance/plan.js";
@@ -23,7 +25,11 @@ const isStage = (s: unknown): s is PlanStage => {
     t === "swap-any" ||
     t === "lend-collateral" ||
     t === "earn-deposit" ||
-    t === "earn-withdraw"
+    t === "earn-withdraw" ||
+    t === "swap-mint" ||
+    t === "switch-move" ||
+    t === "switch-shift" ||
+    t === "switch-repay"
   );
 };
 
@@ -59,11 +65,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const slippageBps = Number.isFinite(Number(body.slippageBps)) ? Number(body.slippageBps) : undefined;
       return sendJson(res, 200, await restorePlanAction(target, source, amount, direction, slippageBps));
     }
+    if (action === "switch-options") {
+      const key = body.key === "JupSOL" ? "JupSOL" : body.key === "JLP" ? "JLP" : null;
+      if (!key) return sendJson(res, 400, { error: "bad key" });
+      return sendJson(res, 200, await switchOptionsAction(key));
+    }
+    if (action === "switch-plan") {
+      const key = body.key === "JupSOL" ? "JupSOL" : body.key === "JLP" ? "JLP" : null;
+      const toVaultId = Number(body.toVaultId);
+      if (!key || !Number.isFinite(toVaultId)) return sendJson(res, 400, { error: "bad key/toVaultId" });
+      return sendJson(res, 200, await switchPlanAction(key, toVaultId));
+    }
     if (action === "build") {
       if (!isStage(body.stage)) {
         return sendJson(res, 400, { error: "bad stage" });
       }
       const out = await buildAction(body.stage);
+      if (!Array.isArray(out) && "skip" in out) return sendJson(res, 200, { skip: true, txs: [] });
       return sendJson(res, 200, { txs: Array.isArray(out) ? out : [out] });
     }
     if (action === "send") {

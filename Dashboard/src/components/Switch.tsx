@@ -1,0 +1,373 @@
+import { IconAlertTriangle, IconArrowLeft, IconCheck, IconChevronRight, IconRefresh } from "@tabler/icons-react";
+import { useEffect, useRef, useState } from "react";
+import { fmtNum, fmtPct } from "../lib/format";
+import type { PlanStage } from "../lib/rebalance/plan";
+import { Card, CardTitle } from "./ui";
+import { PlanInfo, RunActions, StageList } from "./plan-ui";
+import { api } from "./wallet/shared";
+import { WalletShell } from "./wallet/WalletShell";
+import { useStageRunner } from "./wallet/useStageRunner";
+
+const LS_KEY = "fims-switch";
+
+type Key = "JLP" | "JupSOL";
+
+interface SwitchOption {
+  vaultId: number;
+  borrowSymbol: string;
+  borrowMint: string;
+  borrowRateBps: number;
+  collateralFactor: number;
+  borrowable: number;
+  minimumBorrowing: number;
+  existingPositionId: number;
+  risk?: string;
+}
+interface SwitchOptions {
+  key: Key;
+  current: {
+    vaultId: number;
+    positionId: number;
+    borrowSymbol: string;
+    borrowRateBps: number;
+    debtUsd: number;
+    ltv: number;
+    collateralUsd: number;
+  } | null;
+  options: SwitchOption[];
+  error: string | null;
+}
+interface SwitchPlanResponse {
+  mode: "seed" | "loop";
+  stages: PlanStage[];
+  tours: number;
+  positions: never[];
+  kaminoUsdg: number;
+  debtUsd: number;
+  colUsd: number;
+  newLtv: number;
+  seedNeededUsd: number;
+  error: string | null;
+}
+
+const apy = (bps: number) => bps / 10_000; // bps → fraction for fmtPct
+
+const stageDetail = (s: PlanStage) => {
+  if (s.type === "kamino-withdraw") return `≈ ${s.amountUsdg.toFixed(2)} USDG from Kamino`;
+  if (s.type === "kamino-deposit") return `sweep USDG → Kamino`;
+  if (s.type === "swap-mint") {
+    const what = s.baselineRaw != null ? `sweep ${s.inSymbol}` : `≈ ${s.amount.toFixed(2)} ${s.inSymbol}`;
+    return `${what} → ${s.outSymbol}`;
+  }
+  if (s.type === "switch-move") return `${s.debtSymbol} → ${s.newSymbol} · ≈ $${fmtNum(s.debtUsd, 0)}`;
+  if (s.type === "switch-shift") {
+    if (s.closeout) return "move remaining collateral";
+    return `≈ $${fmtNum(s.withdrawUsd, 0)} collateral + borrow ≈ $${fmtNum(s.borrowUsd, 0)}`;
+  }
+  if (s.type === "switch-repay") return `swap ${s.inSymbol} → ${s.outSymbol} + repay${s.final ? " (close)" : ""}`;
+  return "";
+};
+
+function Inner({
+  onDone,
+  onOpenSettings,
+}: {
+  onDone: (totalLamports: number | null) => void;
+  onOpenSettings: () => void;
+}) {
+  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [opts, setOpts] = useState<Partial<Record<Key, SwitchOptions>>>({});
+  const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [key, setKey] = useState<Key | null>(null);
+  const [toVault, setToVault] = useState<SwitchOption | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    setLoadErr(null);
+    try {
+      const [jlp, jupsol] = await Promise.all([
+        api({ action: "switch-options", key: "JLP" }) as Promise<SwitchOptions>,
+        api({ action: "switch-options", key: "JupSOL" }) as Promise<SwitchOptions>,
+      ]);
+      setOpts({ JLP: jlp, JupSOL: jupsol });
+    } catch (e: any) {
+      setLoadErr(String(e?.message ?? e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => {
+    const t = setTimeout(() => void load(), 0);
+    return () => clearTimeout(t);
+  }, []);
+
+  const keyRef = useRef(key);
+  const vaultRef = useRef<number | null>(null);
+  useEffect(() => {
+    keyRef.current = key;
+    vaultRef.current = toVault?.vaultId ?? null;
+  }, [key, toVault]);
+
+  const r = useStageRunner({
+    lsKey: LS_KEY,
+    runCtx: key && toVault ? `switch:${key}:${toVault.vaultId}` : "switch:none",
+    fetchPlan: async () => {
+      if (!keyRef.current || vaultRef.current == null) return null;
+      return api({ action: "switch-plan", key: keyRef.current, toVaultId: vaultRef.current }) as Promise<any>;
+    },
+    onDone,
+  });
+  const { plan, states, unfinished } = r;
+  const planMode = plan && typeof plan === "object" ? (plan as unknown as SwitchPlanResponse) : null;
+
+  // fetch the plan once both choices are made and the user reaches step 3
+  useEffect(() => {
+    if (step === 3 && key && toVault && !plan && !r.loadingPlan) void r.loadPlan();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step, key, toVault]);
+
+  const cur = key ? opts[key]?.current : null;
+  const walletReady = r.connected && !r.wrongWallet && r.canSign;
+  const walletMissing = !r.connected || !!r.wrongWallet;
+  const canExecute =
+    !r.running && walletReady && !!plan && (plan.stages?.length ?? 0) > 0 && !plan.error && !unfinished;
+
+  // ---- step 1: pick the collateral ----
+  if (step === 1) {
+    return (
+      <div className="space-y-3">
+        <Card>
+          <CardTitle
+            right={
+              <button
+                onClick={() => void load()}
+                disabled={loading}
+                className="rounded-lg p-1 text-muted hover:bg-card2 disabled:opacity-50"
+                aria-label="Refresh"
+              >
+                <IconRefresh size={14} className={loading ? "animate-spin" : ""} />
+              </button>
+            }
+          >
+            Which position?
+          </CardTitle>
+          {loading && <p className="text-xs text-muted">Fetching live positions…</p>}
+          {loadErr && <p className="text-xs text-danger">{loadErr}</p>}
+          {!loading &&
+            (["JLP", "JupSOL"] as Key[]).map(k => {
+              const c = opts[k]?.current;
+              return (
+                <button
+                  key={k}
+                  disabled={!c}
+                  onClick={() => {
+                    setKey(k);
+                    setStep(2);
+                  }}
+                  className="mt-2 flex w-full items-center justify-between rounded-lg bg-card2/60 px-3 py-2 text-left disabled:opacity-50"
+                >
+                  <div>
+                    <div className="text-sm font-semibold">{k}</div>
+                    {c ? (
+                      <div className="text-[11px] text-muted">
+                        borrowing {c.borrowSymbol} · {fmtPct(apy(c.borrowRateBps), 2)} · debt ${fmtNum(c.debtUsd, 0)}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-muted">no borrow position</div>
+                    )}
+                  </div>
+                  <IconChevronRight size={16} className="text-muted" />
+                </button>
+              );
+            })}
+        </Card>
+      </div>
+    );
+  }
+
+  // ---- step 2: pick the target counterparty ----
+  if (step === 2 && key) {
+    const o = opts[key];
+    const rateCur = cur?.borrowRateBps ?? 0;
+    const debtUsd = cur?.debtUsd ?? 0;
+    return (
+      <div className="space-y-3">
+        <Card>
+          <CardTitle
+            right={
+              <button
+                onClick={() => {
+                  setStep(1);
+                  setToVault(null);
+                }}
+                className="flex items-center gap-0.5 rounded-lg p-1 text-muted hover:bg-card2"
+                aria-label="Back"
+              >
+                <IconArrowLeft size={14} />
+              </button>
+            }
+          >
+            {key} counterparty
+          </CardTitle>
+          <div className="mt-1 space-y-1.5">
+            {o?.options.map(v => {
+              const isCurrent = cur?.vaultId === v.vaultId;
+              const gain = (debtUsd * (rateCur - v.borrowRateBps)) / 10_000;
+              return (
+                <button
+                  key={v.vaultId}
+                  disabled={isCurrent}
+                  onClick={() => {
+                    setToVault(v);
+                    setStep(3);
+                  }}
+                  className={`w-full rounded-lg px-3 py-2 text-left ${
+                    isCurrent ? "cursor-default bg-accent/10" : "bg-card2/60 hover:bg-card2"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate text-sm font-semibold">{v.borrowSymbol}</span>
+                      {v.risk && (
+                        <span title={v.risk} aria-label={v.risk} className="shrink-0 text-warn">
+                          <IconAlertTriangle size={14} />
+                        </span>
+                      )}
+                      {isCurrent && (
+                        <span className="flex shrink-0 items-center gap-0.5 text-[10px] font-semibold text-accent">
+                          <IconCheck size={12} /> current
+                        </span>
+                      )}
+                    </span>
+                    <span className="shrink-0 text-sm">{fmtPct(apy(v.borrowRateBps), 2)}</span>
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2 text-[11px] text-muted">
+                    {!isCurrent && (
+                      <span className={gain > 0 ? "font-semibold text-ok" : "font-semibold text-warn"}>
+                        {gain >= 0 ? `save $${fmtNum(gain, 0)}/yr` : `+$${fmtNum(Math.abs(gain), 0)}/yr`}
+                      </span>
+                    )}
+                    <span>liquidity ${fmtNum((v.borrowable / 1e6) * 1, 0)}</span>
+                    <span>max LTV {fmtPct(v.collateralFactor, 0)}</span>
+                    <span>{v.existingPositionId ? "existing position" : "new position"}</span>
+                  </div>
+                  {v.risk && !isCurrent && <div className="mt-0.5 text-[10px] leading-tight text-warn">{v.risk}</div>}
+                </button>
+              );
+            })}
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  // ---- step 3: recap + run ----
+  return (
+    <div className="space-y-3">
+      <Card>
+        <CardTitle
+          right={
+            <span className="flex items-center gap-0.5">
+              <PlanInfo />
+              <button
+                onClick={() => {
+                  if (!unfinished) {
+                    setStep(2);
+                    setToVault(null);
+                    r.discard();
+                  }
+                }}
+                disabled={unfinished}
+                className="rounded-lg p-1 text-muted hover:bg-card2 disabled:opacity-50"
+                aria-label="Back"
+              >
+                <IconArrowLeft size={14} />
+              </button>
+              <button
+                onClick={() => void r.loadPlan()}
+                disabled={r.loadingPlan || unfinished}
+                className="rounded-lg p-1 text-muted hover:bg-card2 disabled:opacity-50"
+                aria-label="Refresh plan"
+                title={unfinished ? "Discard the saved run to refresh the plan" : "Refresh plan"}
+              >
+                <IconRefresh size={14} className={r.loadingPlan ? "animate-spin" : ""} />
+              </button>
+            </span>
+          }
+        >
+          Switch {key} {cur ? `${cur.borrowSymbol} → ${toVault?.borrowSymbol}` : ""}
+        </CardTitle>
+        {r.loadingPlan && !plan && <p className="text-xs text-muted">Building the plan…</p>}
+        {r.planErr && <p className="text-xs text-danger">{r.planErr}</p>}
+        {planMode && !planMode.error && cur && toVault && (
+          <div className="mt-2 rounded-lg bg-card2/60 px-3 py-2 text-[11px]">
+            <div className="flex justify-between">
+              <span className="text-muted">mode</span>
+              <span className="font-semibold">
+                {planMode.mode === "seed" ? "seed (Kamino USDG)" : `loop · ${planMode.tours} tours`}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-muted">transactions</span>
+              <span className="font-semibold">{planMode.stages.length}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-muted">debt moved</span>
+              <span className="font-semibold">${fmtNum(planMode.debtUsd, 0)}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-muted">LTV</span>
+              <span className="font-semibold">
+                {fmtPct(cur.ltv, 1)} → {fmtPct(planMode.newLtv, 1)}
+              </span>
+            </div>
+            {planMode.mode === "seed" && (
+              <div className="flex justify-between">
+                <span className="text-muted">seed needed / available</span>
+                <span className="font-semibold">
+                  ${fmtNum(planMode.seedNeededUsd, 0)} / ${fmtNum(planMode.kaminoUsdg, 0)}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+        {plan && (plan.stages?.length ?? 0) > 0 && (
+          <StageList stages={plan.stages} states={states} detail={stageDetail} />
+        )}
+        {planMode?.error && <p className="mt-2 text-xs text-danger">{planMode.error}</p>}
+      </Card>
+
+      <RunActions
+        running={r.running}
+        unfinished={unfinished}
+        walletReady={walletReady}
+        walletMissing={walletMissing}
+        connecting={r.connecting}
+        canExecute={canExecute}
+        signReady={r.signReady}
+        awaitingSignature={states.some(s => s.status === "awaiting signature")}
+        onSign={r.signNow}
+        onCancel={r.cancelSign}
+        onExecute={() => void r.execute()}
+        onResume={() => void r.resume()}
+        onDiscard={r.discard}
+        onOpenSettings={onOpenSettings}
+      />
+    </div>
+  );
+}
+
+export default function Switch({
+  onDone,
+  onOpenSettings,
+}: {
+  onDone: (totalLamports: number | null) => void;
+  onOpenSettings: () => void;
+}) {
+  return (
+    <WalletShell>
+      <Inner onDone={onDone} onOpenSettings={onOpenSettings} />
+    </WalletShell>
+  );
+}

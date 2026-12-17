@@ -113,13 +113,29 @@ describe("filterOccupied + clusterEvents", () => {
 });
 
 describe("attributeLiquidations", () => {
-  const ops: PositionOp[] = [
-    { sig: "a", time: 1, nftId: 161, vaultId: 50, col: 40_000_000, debt: 0, tick: 895 },
-  ];
+  const ops: PositionOp[] = [{ sig: "a", time: 1, nftId: 161, vaultId: 50, col: 40_000_000, debt: 0, tick: 895 }];
   const flow = groupByPosition(ops).get("50/161");
   const liqs: TickLiquidation[] = [
-    { sig: "l1", time: 100, vaultId: 50, hitTicks: [895], totalCol: 3000, totalDebt: 1500, startTick: null, endTick: null },
-    { sig: "l2", time: 200, vaultId: 50, hitTicks: [895], totalCol: 1000, totalDebt: 1000, startTick: null, endTick: null },
+    {
+      sig: "l1",
+      time: 100,
+      vaultId: 50,
+      hitTicks: [895],
+      totalCol: 3000e6,
+      totalDebt: 1500e6,
+      startTick: null,
+      endTick: null,
+    },
+    {
+      sig: "l2",
+      time: 200,
+      vaultId: 50,
+      hitTicks: [895],
+      totalCol: 1000e6,
+      totalDebt: 1000e6,
+      startTick: null,
+      endTick: null,
+    },
   ];
   it("normalizes collateral losses to the exact total", () => {
     const out = attributeLiquidations(flow!, liqs, 6_000_000);
@@ -127,7 +143,7 @@ describe("attributeLiquidations", () => {
   });
   it("weights by repaid debt", () => {
     const out = attributeLiquidations(flow!, liqs, 6_000_000);
-    // weights 1500 vs 1000 → 60/40 split
+    // weights 1500e6 vs 1000e6 → 60/40 split
     expect(out[0].colLost / 6_000_000).toBeCloseTo(0.6, 6);
     expect(out[1].colLost / 6_000_000).toBeCloseTo(0.4, 6);
   });

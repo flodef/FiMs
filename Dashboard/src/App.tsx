@@ -1,5 +1,6 @@
 import {
   IconArrowsExchange,
+  IconArrowsShuffle,
   IconChartLine,
   IconCoin,
   IconCreditCard,
@@ -33,6 +34,7 @@ import { Drawer, StatusBadge, Toast } from "./components/ui";
 
 const Rebalance = lazy(() => import("./components/Rebalance"));
 const Topup = lazy(() => import("./components/Topup"));
+const Switch = lazy(() => import("./components/Switch"));
 const Restore = lazy(() => import("./components/Restore"));
 
 type Tab = "overview" | "positions" | "multiply" | "prices" | "convert";
@@ -149,7 +151,9 @@ export default function App() {
     open: false,
     editing: null,
   });
-  const [drawer, setDrawer] = useState<"prices" | "convert" | "rebalance" | "topup" | "restore" | null>(null);
+  const [drawer, setDrawer] = useState<"prices" | "convert" | "rebalance" | "topup" | "restore" | "switch" | null>(
+    null,
+  );
   const [restoreTarget, setRestoreTarget] = useState<RestoreTarget | null>(null);
   const [toast, setToast] = useState<{ kind: "ok" | "error"; msg: string; duration?: number } | null>(null);
 
@@ -288,6 +292,15 @@ export default function App() {
               <IconScale size={18} />
             </button>
             <button
+              onClick={() => setDrawer("switch")}
+              disabled={!canEditPositions}
+              title={manageHint ?? "Switch counterparty"}
+              className={`${headerBtn} disabled:opacity-40`}
+              aria-label="Switch counterparty"
+            >
+              <IconArrowsShuffle size={18} />
+            </button>
+            <button
               onClick={() => setDrawer("topup")}
               disabled={!canEditPositions}
               title={manageHint ?? "Top up card"}
@@ -423,6 +436,24 @@ export default function App() {
                   setToast({
                     kind: "ok",
                     msg: lamports ? `Rebalance done · fees ${fmtSOL(lamports)} SOL` : "Rebalance done",
+                    duration: 6000,
+                  });
+                }}
+              />
+            </Suspense>
+          </Drawer>
+        )}
+        {drawer === "switch" && (
+          <Drawer title="Switch counterparty" onClose={() => setDrawer(null)} wide>
+            <Suspense fallback={<p className="text-xs text-muted">Loading…</p>}>
+              <Switch
+                onOpenSettings={openSettings}
+                onDone={lamports => {
+                  setDrawer(null);
+                  refreshAfterExecution();
+                  setToast({
+                    kind: "ok",
+                    msg: lamports ? `Switch done · fees ${fmtSOL(lamports)} SOL` : "Switch done",
                     duration: 6000,
                   });
                 }}

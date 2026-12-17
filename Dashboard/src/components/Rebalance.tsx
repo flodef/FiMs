@@ -9,11 +9,11 @@ import { useStageRunner } from "./wallet/useStageRunner";
 
 const LS_KEY = "fims-rebalance";
 
-const stageDetail = (s: PlanStage) => {
+const stageDetail = (debtSymOf: (key: string) => string) => (s: PlanStage) => {
   if (s.type === "lend")
     return s.ops
       .filter(o => o.deltaUsdt !== 0)
-      .map(o => `${o.key} ${o.deltaUsdt > 0 ? "+" : "−"}${Math.abs(o.deltaUsdt).toFixed(2)} USDT`)
+      .map(o => `${o.key} ${o.deltaUsdt > 0 ? "+" : "−"}${Math.abs(o.deltaUsdt).toFixed(2)} ${debtSymOf(o.key)}`)
       .join(", ");
   if (s.type === "kamino-withdraw") return `≈ ${s.amountUsdg.toFixed(2)} USDG`;
   if (s.type === "swap") {
@@ -83,9 +83,13 @@ function Inner({
                   <div className="mt-0.5 text-[11px]">
                     {acted ? (
                       p.repayUsdt > 0 ? (
-                        <span className="font-semibold text-warn">repay {p.repayUsdt.toFixed(2)} USDT</span>
+                        <span className="font-semibold text-warn">
+                          repay {p.repayUsdt.toFixed(2)} {p.debtSymbol ?? "USDT"}
+                        </span>
                       ) : (
-                        <span className="font-semibold text-accent">borrow {p.borrowUsdt.toFixed(2)} USDT</span>
+                        <span className="font-semibold text-accent">
+                          borrow {p.borrowUsdt.toFixed(2)} {p.debtSymbol ?? "USDT"}
+                        </span>
                       )
                     ) : (
                       <span className="text-muted">at target</span>
@@ -99,7 +103,13 @@ function Inner({
         {plan && plan.stages.length === 0 && !plan.error && (
           <p className="mt-2 text-xs text-muted">Already at target</p>
         )}
-        {plan && plan.stages.length > 0 && <StageList stages={plan.stages} states={states} detail={stageDetail} />}
+        {plan && plan.stages.length > 0 && (
+          <StageList
+            stages={plan.stages}
+            states={states}
+            detail={stageDetail(k => plan.positions.find(p => p.key === k)?.debtSymbol ?? "USDT")}
+          />
+        )}
       </Card>
 
       <RunActions

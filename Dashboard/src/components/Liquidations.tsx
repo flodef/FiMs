@@ -29,8 +29,7 @@ interface LiquidationsResult {
   error?: string;
 }
 
-const fmtUsd = (v: number) =>
-  `$${fmtNum(v, v >= 100 ? 0 : 2)}`;
+const fmtUsd = (v: number) => `$${fmtNum(v, v >= 100 ? 0 : 2)}`;
 const fmtDate = (t: number) => {
   const d = new Date(t * 1000);
   return d.toLocaleDateString("fr-FR", { day: "numeric", month: "short", year: "numeric" });
@@ -67,9 +66,7 @@ export function LiquidationsInfo() {
     };
   }, [open]);
 
-  const allEvents = (data?.positions ?? [])
-    .flatMap(p => p.events)
-    .sort((a, b) => b.time - a.time);
+  const allEvents = (data?.positions ?? []).flatMap(p => p.events).sort((a, b) => b.time - a.time);
 
   return (
     <>
@@ -92,14 +89,19 @@ export function LiquidationsInfo() {
           >
             <div className="mb-3 flex items-center justify-between">
               <h2 className="text-sm font-semibold">Liquidations</h2>
-              <button onClick={() => setOpen(false)} className="rounded p-1 text-muted hover:bg-card2" aria-label="Fermer">
+              <button
+                onClick={() => setOpen(false)}
+                className="rounded p-1 text-muted hover:bg-card2"
+                aria-label="Fermer"
+              >
                 <IconX size={16} />
               </button>
             </div>
 
             {data?.scanning && !data.positions.length && (
               <p className="py-6 text-center text-sm text-muted">
-                Reconstruction on-chain en cours…<br />
+                Reconstruction on-chain en cours…
+                <br />
                 <span className="text-xs">(première analyse : quelques minutes)</span>
               </p>
             )}
@@ -113,7 +115,8 @@ export function LiquidationsInfo() {
                   <div className="text-xl font-bold text-danger tabular-nums">{fmtUsd(data.totalCostUsd)}</div>
                   {data.positions.map(p => (
                     <div key={p.vaultId} className="mt-1 text-xs text-muted tabular-nums">
-                      {p.symbol} : {fmtNum(p.totalColLostExact, 2)} {p.symbol} saisis → {fmtUsd(p.totalCostUsd)} de pénalités
+                      {p.symbol} : {fmtNum(p.totalColLostExact, 2)} {p.symbol} saisis → {fmtUsd(p.totalCostUsd)} de
+                      pénalités
                     </div>
                   ))}
                 </div>
@@ -133,8 +136,8 @@ export function LiquidationsInfo() {
                   ))}
                 </div>
                 <p className="mt-2 text-[10px] leading-snug text-muted">
-                  Totaux exacts (reconstruction on-chain) — la répartition par événement est estimée. La perte correspond
-                  à la pénalité du liquidateur (3% JLP, 5% JupSOL) ; le collatéral saisi rembourse la dette.
+                  Totaux exacts (reconstruction on-chain) — la répartition par événement est estimée. La perte
+                  correspond à la pénalité du liquidateur (3% JLP, 5% JupSOL) ; le collatéral saisi rembourse la dette.
                   {data.scanning ? " Analyse en cours…" : ""}
                 </p>
               </>

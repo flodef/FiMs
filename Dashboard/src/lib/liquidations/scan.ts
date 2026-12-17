@@ -16,7 +16,7 @@ import {
   type TickLiquidation,
 } from "./engine.js";
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 interface RpcResponse<T = unknown> {
   result?: T;
@@ -131,16 +131,25 @@ interface TxMeta {
 }
 
 function txAccounts(tx: TxMeta): { keys: string[]; all: string[] } {
-  const keys = tx.transaction.message.accountKeys.map((k) => (typeof k === "string" ? k : k.pubkey));
+  const keys = tx.transaction.message.accountKeys.map(k => (typeof k === "string" ? k : k.pubkey));
   const la = tx.meta?.loadedAddresses ?? {};
   return { keys, all: [...keys, ...(la.writable ?? []), ...(la.readonly ?? [])] };
 }
 
-function ixProgram(ix: TxMeta["transaction"]["message"]["instructions"][number], keys: string[], all: string[]): string | undefined {
+function ixProgram(
+  ix: TxMeta["transaction"]["message"]["instructions"][number],
+  keys: string[],
+  all: string[],
+): string | undefined {
   return ix.programId ?? (ix.programIdIndex != null ? (all[ix.programIdIndex] ?? keys[ix.programIdIndex]) : undefined);
 }
 
-function isIx(ix: TxMeta["transaction"]["message"]["instructions"][number], keys: string[], all: string[], disc: Buffer): boolean {
+function isIx(
+  ix: TxMeta["transaction"]["message"]["instructions"][number],
+  keys: string[],
+  all: string[],
+  disc: Buffer,
+): boolean {
   if (ixProgram(ix, keys, all) !== VAULTS_PROGRAM || !ix.data) return false;
   return Buffer.from(bs58.decode(ix.data)).subarray(0, 8).equals(disc);
 }
@@ -172,26 +181,33 @@ export function tokenFlows(tx: TxMeta): Map<string, { pos: number; neg: number }
 /** Resolve tick numbers for operate entries from their finalPositionTick accounts
  *  (tick id is an i32 LE at offset 10 of the 40-byte tick account). */
 export async function resolveTicks(ops: PositionOp[], url: string): Promise<PositionOp[]> {
-  const addrs = [...new Set(ops.filter((o) => o.tick == null && o.finalTickAddr).map((o) => o.finalTickAddr))] as string[];
+  const addrs = [...new Set(ops.filter(o => o.tick == null && o.finalTickAddr).map(o => o.finalTickAddr))] as string[];
   if (!addrs.length) return ops;
   const tickOf = new Map<string, number>();
   const chunks: string[][] = [];
   for (let start = 0; start < addrs.length; start += 10) chunks.push(addrs.slice(start, start + 10));
-  await pooled(chunks, 3, async (chunk) => {
-    const results = await rpcBatch(chunk.map((a) => ["getAccountInfo", [a, { encoding: "base64" }]]), url);
+  await pooled(chunks, 3, async chunk => {
+    const results = await rpcBatch(
+      chunk.map(a => ["getAccountInfo", [a, { encoding: "base64" }]]),
+      url,
+    );
     for (let i = 0; i < results.length; i++) {
       const acc = (results[i]?.result as { value?: { data?: [string, string] } })?.value;
       if (!acc?.data?.[0]) continue;
       tickOf.set(chunk[i], Buffer.from(acc.data[0], "base64").readInt32LE(10));
     }
   });
-  for (const addr of addrs.filter((a) => !tickOf.has(a))) {
+  for (const addr of addrs.filter(a => !tickOf.has(a))) {
     const results = await rpcBatch([["getAccountInfo", [addr, { encoding: "base64" }]]], url);
     const acc = (results[0]?.result as { value?: { data?: [string, string] } })?.value;
     if (acc?.data?.[0]) tickOf.set(addr, Buffer.from(acc.data[0], "base64").readInt32LE(10));
     await sleep(300);
   }
-  return ops.map((o) => (o.tick == null && o.finalTickAddr && tickOf.has(o.finalTickAddr) ? { ...o, tick: tickOf.get(o.finalTickAddr) as number } : o));
+  return ops.map(o =>
+    o.tick == null && o.finalTickAddr && tickOf.has(o.finalTickAddr)
+      ? { ...o, tick: tickOf.get(o.finalTickAddr) as number }
+      : o,
+  );
 }
 
 /** Scan the wallet for operate events since `cutoffTime`. */
@@ -216,7 +232,7 @@ export async function scanOperates(
         continue;
       }
       const { keys, all } = txAccounts(tx);
-      const opIxs = tx.transaction.message.instructions.filter((ix) => isIx(ix, keys, all, OPERATE_IX_DISC));
+      const opIxs = tx.transaction.message.instructions.filter(ix => isIx(ix, keys, all, OPERATE_IX_DISC));
       if (!opIxs.length) continue;
       const events = parseOperateEvents(tx.meta?.logMessages ?? []);
       for (let k = 0; k < opIxs.length; k++) {
@@ -241,9 +257,9 @@ export async function scanOperates(
   };
   // parallel pass, then a patient serial catch-up pass for rate-limited txs
   let missing: SigInfo[] = [];
-  await pooled(chunks, 3, async (chunk) => {
+  await pooled(chunks, 3, async chunk => {
     const results = await rpcBatch(
-      chunk.map((s) => ["getTransaction", [s.signature, { encoding: "json", maxSupportedTransactionVersion: 1 }]]),
+      chunk.map(s => ["getTransaction", [s.signature, { encoding: "json", maxSupportedTransactionVersion: 1 }]]),
       url,
     );
     missing.push(...processTxs(chunk, results));
@@ -254,7 +270,7 @@ export async function scanOperates(
     for (let start = 0; start < retry.length; start += 5) {
       const chunk = retry.slice(start, start + 5);
       const results = await rpcBatch(
-        chunk.map((s) => ["getTransaction", [s.signature, { encoding: "json", maxSupportedTransactionVersion: 1 }]]),
+        chunk.map(s => ["getTransaction", [s.signature, { encoding: "json", maxSupportedTransactionVersion: 1 }]]),
         url,
       );
       missing.push(...processTxs(chunk, results));
@@ -262,19 +278,22 @@ export async function scanOperates(
     }
   }
   // resolve tick numbers from finalTick accounts
-  const tickAddrs = [...new Set(operates.map((o) => o.finalTickAddr).filter(Boolean))] as string[];
+  const tickAddrs = [...new Set(operates.map(o => o.finalTickAddr).filter(Boolean))] as string[];
   const tickOf = new Map<string, number>();
   const tickChunks: string[][] = [];
   for (let start = 0; start < tickAddrs.length; start += 20) tickChunks.push(tickAddrs.slice(start, start + 20));
-  await pooled(tickChunks, 4, async (chunk) => {
-    const results = await rpcBatch(chunk.map((a) => ["getAccountInfo", [a, { encoding: "base64" }]]), url);
+  await pooled(tickChunks, 4, async chunk => {
+    const results = await rpcBatch(
+      chunk.map(a => ["getAccountInfo", [a, { encoding: "base64" }]]),
+      url,
+    );
     for (let i = 0; i < results.length; i++) {
       const acc = (results[i]?.result as { value?: { data?: [string, string] } })?.value;
       if (!acc?.data?.[0]) continue;
       tickOf.set(chunk[i], Buffer.from(acc.data[0], "base64").readInt32LE(10));
     }
   });
-  return operates.map((o) => ({ ...o, tick: o.finalTickAddr ? (tickOf.get(o.finalTickAddr) ?? null) : null }));
+  return operates.map(o => ({ ...o, tick: o.finalTickAddr ? (tickOf.get(o.finalTickAddr) ?? null) : null }));
 }
 
 interface EnhancedTx {
@@ -291,11 +310,7 @@ interface EnhancedTx {
  * winning liquidation txs reference tick accounts. The RPC-only scan only ever
  * saw failed liquidator spam.
  */
-export async function scanEnhancedTxs(
-  addr: string,
-  apiKey: string,
-  maxPages = 4,
-): Promise<EnhancedTx[]> {
+export async function scanEnhancedTxs(addr: string, apiKey: string, maxPages = 4): Promise<EnhancedTx[]> {
   const out: EnhancedTx[] = [];
   let before: string | undefined;
   const seen = new Set<string>();
@@ -340,7 +355,7 @@ export async function scanTickLiquidations(
   // signature-based, so we filter client-side — cheap: ticks are quiet).
   const candidates = new Map<string, { time: number; ticks: { tick: number; vaultId: number; addr: string }[] }>();
   const newestSigs: Record<string, string> = {};
-  await pooled(tickAddrs, 4, async (t) => {
+  await pooled(tickAddrs, 4, async t => {
     const txs = await scanEnhancedTxs(t.addr, apiKey);
     if (txs.length) newestSigs[t.addr] = txs[0].signature;
     const wmSig = tickWatermarks?.[t.addr];
@@ -417,9 +432,9 @@ export async function scanTickLiquidations(
   const chunks: string[][] = [];
   for (let start = 0; start < sigList.length; start += 10) chunks.push(sigList.slice(start, start + 10));
   let missing: string[] = [];
-  await pooled(chunks, 3, async (chunk) => {
+  await pooled(chunks, 3, async chunk => {
     const results = await rpcBatch(
-      chunk.map((s) => ["getTransaction", [s, { encoding: "json", maxSupportedTransactionVersion: 1 }]]),
+      chunk.map(s => ["getTransaction", [s, { encoding: "json", maxSupportedTransactionVersion: 1 }]]),
       url,
     );
     missing.push(...processWinner(chunk, results));
@@ -430,7 +445,7 @@ export async function scanTickLiquidations(
     for (let start = 0; start < retry.length; start += 4) {
       const chunk = retry.slice(start, start + 4);
       const results = await rpcBatch(
-        chunk.map((s) => ["getTransaction", [s, { encoding: "json", maxSupportedTransactionVersion: 1 }]]),
+        chunk.map(s => ["getTransaction", [s, { encoding: "json", maxSupportedTransactionVersion: 1 }]]),
         url,
       );
       missing.push(...processWinner(chunk, results));

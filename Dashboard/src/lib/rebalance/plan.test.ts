@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildPlan,
+  buildSwitchPlan,
+  resolveTargetPositionId,
   buildRestorePlan,
   buildTopupPlan,
   buildTopupPlanLend,
@@ -863,5 +865,223 @@ describe("explainSimFailure", () => {
     expect(explainSimFailure({ InstructionError: [0, { Custom: 9999 }] }, ["Program xyz failed"])).toBeNull();
     // Custom 6001 without the Jupiter program id → not a slippage error
     expect(explainSimFailure({ InstructionError: [0, { Custom: 6001 }] }, ["Program xyz failed"])).toBeNull();
+  });
+});
+
+// ---------- counterparty switch planner ----------
+
+describe("buildSwitchPlan", () => {
+  const base = {
+    key: "JLP" as const,
+    from: {
+      vaultId: 50,
+      positionId: 161,
+      debtRaw: 75_000e6,
+      debtMint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      debtSymbol: "USDT",
+      debtDecimals: 6,
+      debtPriceUsd: 1,
+      colRaw: 25_000e6,
+      colDecimals: 6,
+      colPriceUsd: 4.6, // colUsd = 115k → ltv ≈ 65%
+      collateralFactor: 0.85,
+    },
+    to: {
+      vaultId: 8,
+      positionId: 2,
+      borrowMint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      borrowSymbol: "USDC",
+      borrowDecimals: 6,
+      borrowPriceUsd: 1,
+      collateralFactor: 0.85,
+      borrowable: 5_000_000e6,
+      minimumBorrowing: 10e6,
+    },
+    baselines: { oldTokenRaw: 0, newTokenRaw: 0, usdgRaw: 0 },
+  };
+
+  test("seed mode: withdraw → swap → move → sweeps → deposit", () => {
+    const r = buildSwitchPlan({ ...base, kaminoUsdg: 100_000 });
+    expect(r.error).toBeNull();
+    expect(r.mode).toBe("seed");
+    const types = r.stages.map(s => s.type);
+    expect(types).toEqual(["kamino-withdraw", "swap-mint", "switch-move", "swap-mint", "swap-mint", "kamino-deposit"]);
+    const wd = r.stages[0];
+    if (wd.type !== "kamino-withdraw") throw new Error("bad");
+    expect(wd.usdtOut).toBeCloseTo(75_000 * 1.003, 3);
+    expect(wd.outSymbol).toBe("USDT");
+    expect(wd.fromVaultId).toBe(50);
+    const move = r.stages[2];
+    if (move.type !== "switch-move") throw new Error("bad");
+    expect(move.fromPositionId).toBe(161);
+    expect(move.toPositionId).toBe(2);
+    expect(move.newLtv).toBeCloseTo(75_000 / 115_000, 3);
+    // sweeps carry the wallet baselines
+    const sweeps = r.stages.filter(s => s.type === "swap-mint" && s.baselineRaw != null);
+    expect(sweeps.length).toBe(2);
+    const dep = r.stages[5];
+    if (dep.type !== "kamino-deposit") throw new Error("bad");
+    expect(dep.baselineRaw).toBe(0);
+    expect(r.seedNeededUsd).toBeCloseTo(75_000 * 1.003, 3);
+  });
+
+  test("old token USDG: no USDG→old swap leg", () => {
+    const r = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 100_000,
+      from: { ...base.from, debtSymbol: "USDG", debtMint: "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH" },
+    });
+    expect(r.error).toBeNull();
+    const types = r.stages.map(s => s.type);
+    expect(types).toEqual(["kamino-withdraw", "switch-move", "swap-mint", "kamino-deposit"]);
+  });
+
+  test("new token USDG: no new-token sweep", () => {
+    const r = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 100_000,
+      to: { ...base.to, borrowSymbol: "USDG", borrowMint: "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH" },
+    });
+    expect(r.error).toBeNull();
+    const types = r.stages.map(s => s.type);
+    // withdraw, swap USDG→USDT, move, sweep old token, deposit — no new-token sweep
+    expect(types).toEqual(["kamino-withdraw", "swap-mint", "switch-move", "swap-mint", "kamino-deposit"]);
+  });
+
+  test("seed exactly at threshold selects seed mode", () => {
+    const r = buildSwitchPlan({ ...base, kaminoUsdg: 75_000 * 1.003 });
+    expect(r.mode).toBe("seed");
+    expect(r.error).toBeNull();
+    const below = buildSwitchPlan({ ...base, kaminoUsdg: 75_000 * 1.003 - 0.01 });
+    expect(below.mode).toBe("loop");
+  });
+
+  test("loop mode: linear tour count, final tour close, closeout shift", () => {
+    const r = buildSwitchPlan({ ...base, kaminoUsdg: 0 });
+    expect(r.error).toBeNull();
+    expect(r.mode).toBe("loop");
+    // slack = 115k − 75k/0.84 ≈ 25.7k per early tour — a handful of tours, not hundreds
+    expect(r.tours).toBeGreaterThanOrEqual(2);
+    expect(r.tours).toBeLessThanOrEqual(30);
+    const shifts = r.stages.filter(s => s.type === "switch-shift");
+    const repays = r.stages.filter(s => s.type === "switch-repay");
+    expect(repays.length).toBe(r.tours);
+    // shift+repay pairs alternate for each tour
+    expect(shifts.filter(s => !("closeout" in s && s.closeout)).length).toBe(r.tours);
+    const lastRepay = repays[repays.length - 1];
+    expect("final" in lastRepay && lastRepay.final).toBe(true);
+    // exactly one closeout shift at the end
+    const closeouts = shifts.filter(s => "closeout" in s && s.closeout);
+    expect(closeouts.length).toBe(1);
+    expect(r.stages[r.stages.length - 1].type).toBe("kamino-deposit");
+    // types alternate shift/repay for the tours
+    const types = r.stages.map(s => s.type);
+    expect(types[0]).toBe("switch-shift");
+    expect(types[1]).toBe("switch-repay");
+  });
+
+  test("loop: every tour borrow respects minimumBorrowing and borrowable", () => {
+    const r = buildSwitchPlan({ ...base, kaminoUsdg: 0 });
+    expect(r.error).toBeNull();
+    for (const s of r.stages) {
+      if (s.type === "switch-shift" && !s.closeout) {
+        expect(s.borrowUsd).toBeGreaterThanOrEqual(10);
+        expect(s.borrowUsd).toBeLessThanOrEqual(5_000_000);
+      }
+    }
+  });
+
+  test("loop converges: total repaid ≈ debt, slack never negative", () => {
+    const r = buildSwitchPlan({ ...base, kaminoUsdg: 0 });
+    expect(r.error).toBeNull();
+    const repays = r.stages.filter(s => s.type === "switch-repay");
+    const total = repays.reduce((s, x) => s + (x.type === "switch-repay" ? x.amountUsd : 0), 0);
+    expect(total).toBeGreaterThanOrEqual(75_000);
+    expect(total).toBeLessThan(75_000 * 1.2);
+  });
+
+  test("guard: minimumBorrowing violation fails the seed plan", () => {
+    const r = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 100_000,
+      to: { ...base.to, minimumBorrowing: 100_000e6 },
+    });
+    expect(r.error).toMatch(/minimum/);
+    expect(r.stages.length).toBe(0);
+  });
+
+  test("guard: borrowable liquidity violation fails the seed plan", () => {
+    const r = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 100_000,
+      to: { ...base.to, borrowable: 1_000e6 },
+    });
+    expect(r.error).toMatch(/liquidity/);
+  });
+
+  test("guard: LTV at the ceiling cannot switch", () => {
+    const r = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 100_000,
+      from: { ...base.from, debtRaw: 97_000e6 }, // ltv ≈ 84.3% ≥ 84% ceiling
+    });
+    expect(r.error).toMatch(/LTV/);
+  });
+
+  test("guard: same vault rejected, empty position rejected", () => {
+    expect(buildSwitchPlan({ ...base, kaminoUsdg: 100_000, to: { ...base.to, vaultId: 50 } }).error).toMatch(/same/);
+    expect(buildSwitchPlan({ ...base, kaminoUsdg: 100_000, from: { ...base.from, debtRaw: 0 } }).error).toMatch(
+      /empty/,
+    );
+  });
+
+  test("loop slack uses the SOURCE vault collateral factor, not the target's", () => {
+    // source cf 75% → slack = col − debt/0.74 per tour, smaller than with 85%
+    const low = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 0,
+      from: { ...base.from, collateralFactor: 0.75 },
+    });
+    const high = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 0,
+      from: { ...base.from, collateralFactor: 0.85 },
+    });
+    expect(low.error).toBeNull();
+    expect(high.error).toBeNull();
+    const firstW = (r: typeof low) => {
+      const s = r.stages.find(x => x.type === "switch-shift");
+      return s?.type === "switch-shift" ? s.withdrawUsd : 0;
+    };
+    // slack low = 115k − 75k/0.74 ≈ 13.6k ; slack high = 115k − 75k/0.84 ≈ 25.7k
+    expect(firstW(low)).toBeCloseTo(115_000 - 75_000 / 0.74, 0);
+    expect(firstW(high)).toBeCloseTo(115_000 - 75_000 / 0.84, 0);
+  });
+
+  test("loop mode error when slack is zero (LTV above ceiling)", () => {
+    const r = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 0,
+      from: { ...base.from, debtRaw: 97_000e6 },
+    });
+    expect(r.error).toBeTruthy();
+  });
+});
+
+describe("resolveTargetPositionId", () => {
+  const pos = (vaultId: number, positionId: number, supplyRaw: number) => ({ vaultId, positionId, supplyRaw });
+  test("planned id ≠ 0 is kept as-is", () => {
+    expect(resolveTargetPositionId([pos(8, 2, 100)], 8, 5)).toBe(5);
+    expect(resolveTargetPositionId([], 8, 7)).toBe(7);
+  });
+  test("planned 0 picks the wallet's existing position in that vault", () => {
+    expect(resolveTargetPositionId([pos(8, 2, 100)], 8, 0)).toBe(2);
+  });
+  test("planned 0 picks the largest supply when several exist", () => {
+    expect(resolveTargetPositionId([pos(8, 2, 100), pos(8, 9, 5000), pos(8, 4, 300)], 8, 0)).toBe(9);
+  });
+  test("positions in other vaults are ignored; none → 0 (create)", () => {
+    expect(resolveTargetPositionId([pos(50, 161, 9999)], 8, 0)).toBe(0);
+    expect(resolveTargetPositionId([], 8, 0)).toBe(0);
   });
 });

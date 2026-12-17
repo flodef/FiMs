@@ -1,4 +1,4 @@
-import { DANGER_RATIO, type SpendCard, WALLET } from "../config.js";
+import { DANGER_RATIO, usdStable, type SpendCard, WALLET } from "../config.js";
 import { invalidateLastGood } from "../storage.js";
 import {
   buildEarnDepositTx,
@@ -6,21 +6,24 @@ import {
   buildKaminoTx,
   buildLendCollateralTx,
   buildLendTxFitted,
-  buildMigrateCloseTx,
-  buildMigrateOpenTx,
   buildSpendTransferTx,
   buildSwapTx,
+  buildSwitchMoveTx,
+  buildSwitchRepayTx,
+  buildSwitchShiftTx,
   deserializeTx,
   fetchEarnEurc,
   fetchKaminoUsdg,
+  fetchAllLendPositions,
+  fetchLendVaultMeta,
   fetchLendVaultPositions,
-  getMigrationPlan,
   getPlan,
   getRestorePlan,
   getTopupPlan,
   rpc,
   sendTxAndConfirm,
   simulateTx,
+  sizeUsdgForToken,
   sizeUsdgForUsdt,
   statusTxAndConfirm,
   walletTokenBalance,
@@ -30,9 +33,11 @@ import {
   type TxOutcome,
 } from "./live.js";
 import {
+  buildSwitchPlan,
   distributeRepayRaw,
   explainSimFailure,
-  MIGRATION_VAULTS,
+  resolveTargetPositionId,
+  RISKY_STABLES,
   RESTORE_MAX_USD,
   RESTORE_TOKENS,
   slippageBpsFor,
@@ -40,6 +45,7 @@ import {
   type LendOp,
   type PlanStage,
   type RebalancePlan,
+  type RebalanceKey,
   type RestoreSource,
   type RestoreTarget,
 } from "./plan.js";
@@ -82,10 +88,6 @@ export async function restorePlanAction(
   return getRestorePlan(target, source, amount, direction, slippageBps);
 }
 
-export async function migrationPlanAction(): Promise<RebalancePlan> {
-  return getMigrationPlan();
-}
-
 interface BuiltTx {
   tx: string;
   size: number;
@@ -109,9 +111,12 @@ async function simulateOrFail(tx: string, slippageBps?: number) {
  * type + per-position deltas — never by stage index, so mid-run re-plans can't
  * strand funds or repeat completed work.
  */
-export async function buildAction(stage: PlanStage): Promise<BuiltTx | BuiltTx[]> {
-  if (stage.purpose === "migrate" || stage.type === "migrate-close" || stage.type === "migrate-open") {
-    return buildMigrateStage(stage);
+export async function buildAction(stage: PlanStage): Promise<BuiltTx | BuiltTx[] | { skip: true }> {
+  if (stage.purpose === "switch" || stage.type.startsWith("switch-")) {
+    return buildSwitchStage(stage);
+  }
+  if (stage.type === "swap-mint") {
+    return buildSwapMintStage(stage);
   }
   if (
     stage.purpose === "topup" ||
@@ -133,7 +138,9 @@ export async function buildAction(stage: PlanStage): Promise<BuiltTx | BuiltTx[]
   const totalFreshRepay = plan.positions.reduce((s, p) => s + p.repayUsdt, 0);
 
   if (stage.type === "lend") {
-    const usdtBalRaw = await walletTokenBalanceRaw(connection, USDT_MINT);
+    const firstPos = plan.positions.find(pp => stage.ops.some(o => o.key === pp.key));
+    const debtMint = firstPos?.debtMint ?? USDT_MINT;
+    const usdtBalRaw = await walletTokenBalanceRaw(connection, debtMint);
     // pass 1: borrows clamped to fresh borrowUsdt×1.01; repays kept as candidates
     let borrowInRaw = 0;
     const staged = stage.ops
@@ -205,6 +212,7 @@ export async function buildAction(stage: PlanStage): Promise<BuiltTx | BuiltTx[]
           deltaRawUsdt: o.deltaRawUsdt,
         })),
         availableRaw,
+        debtMint,
       );
     } catch (e: any) {
       throw new HttpError(422, String(e?.message ?? e));
@@ -223,8 +231,8 @@ export async function buildAction(stage: PlanStage): Promise<BuiltTx | BuiltTx[]
     if (usdtOut < 1) throw new HttpError(422, "nothing to withdraw — positions already at target");
     const kamino = await fetchKaminoUsdg();
     if (!kamino.reserve) throw new HttpError(422, "no Kamino USDG deposit found");
-    // size USDG needed via an ExactIn probe (Jupiter has no ExactOut routes for USDG↔USDT)
-    const sized = await sizeUsdgForUsdt(usdtOut);
+    // size USDG needed via an ExactIn probe (Jupiter has no ExactOut routes for USDG pairs)
+    const sized = await sizeUsdgForToken(stage.outMint ?? USDT_MINT, usdtOut);
     const withdrawUnits = sized.usdg;
     const kaminoRaw = kamino.amount * 1e6;
     if (withdrawUnits * 1e6 > kaminoRaw) {
@@ -348,155 +356,6 @@ async function buildTopupStage(stage: PlanStage): Promise<BuiltTx> {
  * positions at build time; the JLP collateral-withdraw danger guard is re-checked
  * with fresh vault data. Kamino USDG is capped at 20k USD per restore.
  */
-/**
- * Migration stages — built against FRESH state like restore, with an extra
- * safety rule: nothing here relies on planned amounts strictly, collateral
- * sweeps are wallet-capped, and every borrow is LTV-capped at the vault's
- * collateral factor. Every tx is simulated before reaching the user.
- */
-async function buildMigrateStage(stage: PlanStage): Promise<BuiltTx> {
-  const connection = rpc();
-
-  if (stage.type === "migrate-close") {
-    const vaults = await fetchLendVaultPositions();
-    const v = vaults.find(x => x.key === stage.key && x.vaultId === stage.vaultId && x.positionId === stage.positionId);
-    if (!v) throw new HttpError(422, `${stage.key} position (vault ${stage.vaultId}) introuvable — déjà migrée ?`);
-    if (MIGRATION_VAULTS[stage.key]?.fromVault !== stage.vaultId) {
-      throw new HttpError(422, `vault ${stage.vaultId} is not the USDT migration source for ${stage.key}`);
-    }
-    // the repay pulls USDT from the wallet — bail early if it clearly can't cover
-    const usdtRaw = await walletTokenBalanceRaw(connection, USDT_MINT);
-    const debtRaw = v.debt * 10 ** 6;
-    if (usdtRaw < debtRaw * 0.995) {
-      throw new HttpError(
-        422,
-        `USDT insuffisant pour rembourser ${stage.key}: ~${(debtRaw / 1e6).toFixed(0)} requis, ${(usdtRaw / 1e6).toFixed(0)} en wallet`,
-      );
-    }
-    const built = await buildMigrateCloseTx({ vaultId: v.vaultId, positionId: v.positionId });
-    const simulation = await simulateOrFail(built.txB64);
-    return {
-      tx: built.txB64,
-      size: built.size,
-      quote: { repaidUsdt: v.debt, colOut: v.supplyAmount },
-      simulation,
-    };
-  }
-
-  if (stage.type === "migrate-open") {
-    if (MIGRATION_VAULTS[stage.key]?.toVault !== stage.vaultId) {
-      throw new HttpError(422, `vault ${stage.vaultId} is not the USDC migration target for ${stage.key}`);
-    }
-    // sweep whatever collateral the close stage withdrew — wallet-capped
-    const mint = RESTORE_TOKENS[stage.key === "JLP" ? "jlp" : "jupsol"].mint;
-    const balRaw = await walletTokenBalanceRaw(connection, mint);
-    if (balRaw <= 0) {
-      throw new HttpError(422, `Pas de ${stage.key} en wallet — le stage migrate-close a-t-il bien été exécuté ?`);
-    }
-    // LTV-cap the borrow at the vault's collateral factor with headroom
-    const vaults = await fetchLendVaultPositions();
-    const src = vaults.find(x => x.key === stage.key);
-    const price = src?.supplyPriceUsd ?? 0;
-    const dec = src?.supplyDecimals ?? (stage.key === "JLP" ? 6 : 9);
-    if (!(price > 0)) throw new HttpError(422, `prix ${stage.key} indisponible`);
-    const cf = src?.collateralFactor ?? (stage.key === "JLP" ? 0.85 : 0.75);
-    const colUsd = (balRaw / 10 ** dec) * price;
-    const maxBorrow = colUsd * cf * 0.995;
-    const borrowRaw = Math.round(Math.min(stage.borrowUsdc, maxBorrow) * 10 ** 6);
-    if (borrowRaw <= 0) throw new HttpError(422, "borrow amount too small after LTV cap");
-    if (stage.borrowUsdc > maxBorrow * 1.001) {
-      throw new HttpError(
-        422,
-        `borrow ${stage.borrowUsdc.toFixed(0)} USDC dépasserait le collateral factor (${maxBorrow.toFixed(0)} max) — prix en défaveur, re-planifie`,
-      );
-    }
-    const built = await buildMigrateOpenTx({
-      vaultId: stage.vaultId,
-      positionId: stage.positionId,
-      colRaw: balRaw,
-      borrowRawUsdc: borrowRaw,
-    });
-    const simulation = await simulateOrFail(built.txB64);
-    return {
-      tx: built.txB64,
-      size: built.size,
-      quote: { colIn: balRaw / 10 ** dec, borrowedUsdc: borrowRaw / 1e6 },
-      simulation,
-    };
-  }
-
-  if (stage.type === "kamino-withdraw") {
-    // migration sizes run to the full debt — no restore/topup cap applies, the
-    // plan itself sized usdtOut to the fresh total debt with a small buffer
-    const usdtOut = stage.usdtOut;
-    if (!(usdtOut > 1)) throw new HttpError(422, "migration withdraw must cover the debt");
-    const kamino = await fetchKaminoUsdg();
-    if (!kamino.reserve) throw new HttpError(422, "no Kamino USDG deposit found");
-    const sized = await sizeUsdgForUsdt(usdtOut);
-    if (sized.usdg * 1e6 > kamino.amount * 1e6) {
-      throw new HttpError(
-        422,
-        `Kamino USDG insuffisant : ~${sized.usdg.toFixed(0)} requis, ${kamino.amount.toFixed(0)} disponibles — la seed ne couvre plus la dette`,
-      );
-    }
-    const built = await buildKaminoTx("withdraw", sized.usdg, kamino.reserve);
-    const simulation = await simulateOrFail(built.txB64);
-    return {
-      tx: built.txB64,
-      size: built.size,
-      quote: { usdgIn: sized.usdg, usdtOut, rate: sized.rate },
-      simulation,
-    };
-  }
-
-  if (stage.type === "swap" && stage.pair === "usdg-usdt") {
-    const usdgBal = await walletTokenBalance(connection, USDG_MINT);
-    const amountRaw = Math.min(Math.round(stage.amount * CAP * 1e6), Math.floor(usdgBal * 1e6));
-    if (amountRaw <= 0) throw new HttpError(422, "wallet USDG balance too low for swap");
-    const bps = slippageBpsFor(USDG_MINT, USDT_MINT);
-    const built = await buildSwapTx(USDG_MINT, USDT_MINT, amountRaw, "ExactIn", bps);
-    const simulation = await simulateOrFail(built.txB64, bps);
-    return {
-      tx: built.txB64,
-      size: built.size,
-      quote: { inAmount: built.quote.inAmount / 1e6, outAmount: built.quote.outAmount / 1e6 },
-      simulation,
-    };
-  }
-
-  if (stage.type === "swap-any") {
-    if (stage.inToken !== "usdc" || stage.outToken !== "usdg") {
-      throw new HttpError(422, "migration swap must be USDC → USDG");
-    }
-    // sweep the borrowed USDC — wallet-capped like restore
-    const balRaw = await walletTokenBalanceRaw(connection, RESTORE_TOKENS.usdc.mint);
-    const amountRaw = Math.min(Math.round(stage.amount * CAP * 1e6), balRaw);
-    if (amountRaw <= 0) throw new HttpError(422, "pas d'USDC en wallet — les stages migrate-open ont-ils été exécutés ?");
-    const bps = slippageBpsFor(RESTORE_TOKENS.usdc.mint, USDG_MINT, stage.slippageBps);
-    const built = await buildSwapTx(RESTORE_TOKENS.usdc.mint, USDG_MINT, amountRaw, "ExactIn", bps);
-    const simulation = await simulateOrFail(built.txB64, bps);
-    return {
-      tx: built.txB64,
-      size: built.size,
-      quote: { inAmount: built.quote.inAmount / 1e6, outAmount: built.quote.outAmount / 1e6 },
-      simulation,
-    };
-  }
-
-  if (stage.type === "kamino-deposit") {
-    const usdgBal = await walletTokenBalance(connection, USDG_MINT);
-    const amount = Math.min(stage.amountUsdg * RESTORE_DEPOSIT_CAP, usdgBal);
-    if (amount <= 0) throw new HttpError(422, "wallet USDG balance too low for Kamino deposit");
-    const kamino = await fetchKaminoUsdg();
-    if (!kamino.reserve) throw new HttpError(422, "no Kamino USDG reserve found");
-    const built = await buildKaminoTx("deposit", amount, kamino.reserve);
-    const simulation = await simulateOrFail(built.txB64);
-    return { tx: built.txB64, size: built.size, simulation };
-  }
-
-  throw new HttpError(422, "unsupported migrate stage");
-}
-
 async function buildRestoreStage(stage: PlanStage): Promise<BuiltTx> {
   const connection = rpc();
 
@@ -619,6 +478,424 @@ async function buildRestoreStage(stage: PlanStage): Promise<BuiltTx> {
   }
 
   throw new HttpError(422, "unsupported restore stage");
+}
+
+// ---------------------------------------------------------------------------
+// Counterparty switch
+// ---------------------------------------------------------------------------
+
+const USDG_DEC = 6;
+
+/** Generic mint swap for rebalance debt-token legs (non-switch): ExactIn of the
+ *  planned amount capped by the fresh wallet balance — same semantics as the
+ *  legacy USDT swap stages. */
+async function buildSwapMintStage(stage: PlanStage): Promise<BuiltTx> {
+  if (stage.type !== "swap-mint") throw new HttpError(422, "unsupported stage");
+  const connection = rpc();
+  const inBalRaw = await walletTokenBalanceRaw(connection, stage.inMint);
+  const cap = stage.amount * (stage.inSymbol.toUpperCase() === "USDG" ? 1.005 : 1.001);
+  const amountRaw = Math.min(Math.round(cap * 10 ** stage.inDecimals), inBalRaw);
+  if (amountRaw <= 0) throw new HttpError(422, `wallet ${stage.inSymbol} balance too low for swap`);
+  const bps = slippageBpsFor(stage.inMint, stage.outMint, stage.slippageBps);
+  const built = await buildSwapTx(stage.inMint, stage.outMint, amountRaw, "ExactIn", bps);
+  const simulation = await simulateOrFail(built.txB64, bps);
+  return {
+    tx: built.txB64,
+    size: built.size,
+    quote: {
+      inAmount: built.quote.inAmount / 10 ** stage.inDecimals,
+      outAmount: built.quote.outAmount / 10 ** stage.outDecimals,
+    },
+    simulation,
+  };
+}
+
+export interface SwitchOption {
+  vaultId: number;
+  borrowSymbol: string;
+  borrowMint: string;
+  borrowRateBps: number;
+  collateralFactor: number;
+  borrowable: number;
+  minimumBorrowing: number;
+  existingPositionId: number;
+  risk?: string;
+}
+
+export interface SwitchOptions {
+  key: RebalanceKey;
+  current: {
+    vaultId: number;
+    positionId: number;
+    borrowSymbol: string;
+    borrowRateBps: number;
+    debtUsd: number;
+    ltv: number;
+    collateralUsd: number;
+  } | null;
+  options: SwitchOption[];
+  error: string | null;
+}
+
+/** Vaults the position of `key` could switch to — same collateral, allowlisted stable. */
+export async function switchOptionsAction(key: RebalanceKey): Promise<SwitchOptions> {
+  const [vaults, positions, allPos] = await Promise.all([
+    fetchLendVaultMeta(),
+    fetchLendVaultPositions().catch(() => []),
+    fetchAllLendPositions().catch(() => []),
+  ]);
+  const mine = positions.filter(p => p.key === key && p.debt > 0);
+  mine.sort((a, b) => b.debt - a.debt);
+  const cur = mine[0] ?? null;
+  const curMeta = cur ? vaults.find(v => v.id === cur.vaultId) : undefined;
+  const options: SwitchOption[] = vaults
+    .filter(v => v.supplyToken.symbol === key && usdStable(v.borrowToken.symbol) != null)
+    .map(v => {
+      const existing = allPos.find(p => p.vaultId === v.id);
+      const stable = usdStable(v.borrowToken.symbol)!;
+      return {
+        vaultId: v.id,
+        borrowSymbol: stable.symbol,
+        borrowMint: v.borrowToken.address || stable.mint,
+        borrowRateBps: v.borrowRate,
+        collateralFactor: v.collateralFactor / 1000,
+        borrowable: v.borrowable,
+        minimumBorrowing: v.minimumBorrowing,
+        existingPositionId: existing?.positionId ?? 0,
+        risk: RISKY_STABLES[stable.symbol],
+      };
+    })
+    .sort((a, b) => a.borrowRateBps - b.borrowRateBps);
+  return {
+    key,
+    current: cur
+      ? {
+          vaultId: cur.vaultId,
+          positionId: cur.positionId,
+          borrowSymbol: cur.debtSymbol,
+          borrowRateBps: curMeta?.borrowRate ?? 0,
+          debtUsd: cur.debt * cur.debtPriceUsd,
+          ltv: cur.collateralUsd > 0 ? (cur.debt * cur.debtPriceUsd) / cur.collateralUsd : 0,
+          collateralUsd: cur.collateralUsd,
+        }
+      : null,
+    options,
+    error: cur ? null : `no ${key} borrow position found`,
+  };
+}
+
+export interface SwitchPlanResponse {
+  mode: "seed" | "loop";
+  stages: PlanStage[];
+  tours: number;
+  positions: RebalancePlan["positions"];
+  kaminoUsdg: number;
+  debtUsd: number;
+  colUsd: number;
+  newLtv: number;
+  seedNeededUsd: number;
+  error: string | null;
+}
+
+/** Fresh planner input → pure buildSwitchPlan. Amounts are re-derived at every
+ *  stage build; the plan is display + structure only. */
+export async function switchPlanAction(key: RebalanceKey, toVaultId: number): Promise<SwitchPlanResponse> {
+  const [vaults, positions, allPos, kamino] = await Promise.all([
+    fetchLendVaultMeta(),
+    fetchLendVaultPositions(),
+    fetchAllLendPositions(),
+    fetchKaminoUsdg(),
+  ]);
+  const mine = positions.filter(pp => pp.key === key && pp.debt > 0);
+  mine.sort((a, b) => b.debt - a.debt);
+  const fromPos = mine[0];
+  if (!fromPos) throw new HttpError(422, `no ${key} borrow position found`);
+  const fromMeta = vaults.find(v => v.id === fromPos.vaultId);
+  const toMeta = vaults.find(v => v.id === toVaultId);
+  if (!fromMeta || !toMeta) throw new HttpError(422, "unknown vault");
+  if (toMeta.supplyToken.symbol !== fromMeta.supplyToken.symbol) {
+    throw new HttpError(422, "target vault holds a different collateral");
+  }
+  const toStable = usdStable(toMeta.borrowToken.symbol);
+  if (!toStable) throw new HttpError(422, "target vault borrow token is not an allowed USD stable");
+  const existing = allPos.find(pp => pp.vaultId === toVaultId);
+  const connection = rpc();
+  const [oldTokenRaw, newTokenRaw, usdgRaw] = await Promise.all([
+    walletTokenBalanceRaw(connection, fromPos.debtMint),
+    walletTokenBalanceRaw(connection, toMeta.borrowToken.address || toStable.mint),
+    walletTokenBalanceRaw(connection, USDG_MINT),
+  ]);
+  const result = buildSwitchPlan({
+    key,
+    from: {
+      vaultId: fromPos.vaultId,
+      positionId: fromPos.positionId,
+      debtRaw: Math.round(fromPos.debt * 10 ** fromPos.debtDecimals),
+      debtMint: fromPos.debtMint,
+      debtSymbol: fromPos.debtSymbol,
+      debtDecimals: fromPos.debtDecimals,
+      debtPriceUsd: fromPos.debtPriceUsd,
+      colRaw: Math.round(fromPos.supplyRaw),
+      colDecimals: fromPos.supplyDecimals,
+      colPriceUsd: fromPos.supplyPriceUsd,
+      collateralFactor: fromMeta.collateralFactor / 1000,
+    },
+    to: {
+      vaultId: toVaultId,
+      positionId: existing?.positionId ?? 0,
+      borrowMint: toMeta.borrowToken.address || toStable.mint,
+      borrowSymbol: toStable.symbol,
+      borrowDecimals: toMeta.borrowToken.decimals,
+      borrowPriceUsd: toMeta.borrowToken.price || 1,
+      collateralFactor: toMeta.collateralFactor / 1000,
+      borrowable: toMeta.borrowable,
+      minimumBorrowing: toMeta.minimumBorrowing,
+      existingColRaw: existing?.supplyRaw ?? 0,
+      existingDebtRaw: existing?.borrowRaw ?? 0,
+    },
+    kaminoUsdg: kamino.amount,
+    baselines: { oldTokenRaw, newTokenRaw, usdgRaw },
+  });
+  return {
+    mode: result.mode,
+    stages: result.stages,
+    tours: result.tours,
+    positions: [],
+    kaminoUsdg: kamino.amount,
+    debtUsd: result.debtUsd,
+    colUsd: result.colUsd,
+    newLtv: result.newLtv,
+    seedNeededUsd: result.seedNeededUsd,
+    error: result.error,
+  };
+}
+
+/** Fresh on-chain state for one vault position + its meta — the validation base
+ *  of every switch stage (client amounts are never trusted). */
+async function freshSwitchState(vaultId: number, positionId: number) {
+  const [allPos, vaults] = await Promise.all([fetchAllLendPositions(), fetchLendVaultMeta()]);
+  const pos = allPos.find(pp => pp.vaultId === vaultId && pp.positionId === positionId) ?? null;
+  const meta = vaults.find(v => v.id === vaultId) ?? null;
+  return { pos, meta };
+}
+
+async function buildSwitchStage(stage: PlanStage): Promise<BuiltTx | BuiltTx[] | { skip: true }> {
+  const connection = rpc();
+
+  // ---- seed withdraw: sized against the FRESH debt of the position being switched ----
+  if (stage.type === "kamino-withdraw") {
+    const outMint = stage.outMint ?? USDT_MINT;
+    const outDec = stage.outDecimals ?? 6;
+    let needUnits = stage.usdtOut;
+    if (stage.fromVaultId != null && stage.fromPositionId != null) {
+      const { pos, meta } = await freshSwitchState(stage.fromVaultId, stage.fromPositionId);
+      if (!pos || !meta) throw new HttpError(422, "switch source position not found");
+      if (!(pos.borrowRaw > 0)) return { skip: true }; // debt already moved
+      const freshDebtUnits = pos.borrowRaw / 10 ** meta.borrowToken.decimals;
+      needUnits = freshDebtUnits * 1.003;
+      // sanity: never stray far from the client-planned amount
+      if (needUnits > stage.usdtOut * 1.2) needUnits = stage.usdtOut * 1.2;
+    }
+    const kamino = await fetchKaminoUsdg();
+    if (!kamino.reserve) throw new HttpError(422, "no Kamino USDG deposit found");
+    const sized = await sizeUsdgForToken(outMint, needUnits);
+    if (sized.usdg * 1e6 > kamino.amount * 1e6) {
+      throw new HttpError(
+        422,
+        `Kamino USDG insufficient: need ~${sized.usdg.toFixed(2)}, have ${kamino.amount.toFixed(2)}`,
+      );
+    }
+    const built = await buildKaminoTx("withdraw", sized.usdg, kamino.reserve);
+    const simulation = await simulateOrFail(built.txB64);
+    return {
+      tx: built.txB64,
+      size: built.size,
+      quote: { usdgIn: sized.usdg, out: needUnits, outDecimals: outDec, rate: sized.rate },
+      simulation,
+    };
+  }
+
+  // ---- generic swaps: exact (seed leg) or baseline-delta (sweeps) ----
+  if (stage.type === "swap-mint") {
+    const balRaw = await walletTokenBalanceRaw(connection, stage.inMint);
+    let amountRaw: number;
+    if (stage.baselineRaw != null) {
+      amountRaw = balRaw - stage.baselineRaw;
+      if (amountRaw < 1) return { skip: true }; // nothing to sweep
+    } else {
+      amountRaw = Math.min(Math.round(stage.amount * 1.005 * 10 ** stage.inDecimals), balRaw);
+    }
+    amountRaw = Math.min(amountRaw, balRaw);
+    if (amountRaw <= 0) return { skip: true };
+    const bps = slippageBpsFor(stage.inMint, stage.outMint, stage.slippageBps);
+    const built = await buildSwapTx(stage.inMint, stage.outMint, amountRaw, "ExactIn", bps);
+    const simulation = await simulateOrFail(built.txB64, bps);
+    return {
+      tx: built.txB64,
+      size: built.size,
+      quote: {
+        inAmount: built.quote.inAmount / 10 ** stage.inDecimals,
+        outAmount: built.quote.outAmount / 10 ** stage.outDecimals,
+      },
+      simulation,
+    };
+  }
+
+  // ---- seed return: deposit the USDG delta back to Kamino ----
+  if (stage.type === "kamino-deposit") {
+    const balRaw = await walletTokenBalanceRaw(connection, USDG_MINT);
+    const amountRaw =
+      stage.baselineRaw != null
+        ? balRaw - stage.baselineRaw
+        : Math.min(Math.round(stage.amountUsdg * 1.001 * 1e6), balRaw);
+    if (amountRaw < 1) return { skip: true };
+    const kamino = await fetchKaminoUsdg();
+    if (!kamino.reserve) throw new HttpError(422, "no Kamino USDG reserve found");
+    const built = await buildKaminoTx("deposit", amountRaw / 10 ** USDG_DEC, kamino.reserve);
+    const simulation = await simulateOrFail(built.txB64);
+    return { tx: built.txB64, size: built.size, simulation };
+  }
+
+  // ---- seed move: close the old position, open the new one — ONE tx ----
+  if (stage.type === "switch-move") {
+    const allPos = await fetchAllLendPositions();
+    // positionId 0 in the plan means "create" — but a retry after a partial run
+    // must reuse the position the first attempt created, not spawn another
+    const toPositionId = resolveTargetPositionId(allPos, stage.toVaultId, stage.toPositionId);
+    const [{ pos: fromPos, meta: fromMeta }, { meta: toMeta }, targetPos] = await Promise.all([
+      freshSwitchState(stage.fromVaultId, stage.fromPositionId),
+      freshSwitchState(stage.toVaultId, 0),
+      toPositionId ? freshSwitchState(stage.toVaultId, toPositionId) : Promise.resolve({ pos: null, meta: null }),
+    ]);
+    if (!fromPos || !fromMeta || !toMeta) throw new HttpError(422, "switch position or vault not found");
+    if (!(fromPos.borrowRaw > 0) && !(fromPos.supplyRaw > 0)) return { skip: true }; // already moved
+    const colRaw = fromPos.supplyRaw;
+    const debtUnits = fromPos.borrowRaw / 10 ** fromMeta.borrowToken.decimals;
+    const debtUsd = debtUnits * (fromMeta.borrowToken.price || 1);
+    const newPrice = toMeta.borrowToken.price || 1;
+    const borrowRaw = Math.ceil(((debtUsd / newPrice) * 10 ** toMeta.borrowToken.decimals * 1.0002) / 1);
+    // adjust for existing target debt: total LTV after the move must stay under the ceiling
+    const existDebtRaw = targetPos?.pos?.borrowRaw ?? 0;
+    const existColRaw = targetPos?.pos?.supplyRaw ?? 0;
+    const colUsd = ((colRaw + existColRaw) / 10 ** fromMeta.supplyToken.decimals) * fromMeta.supplyToken.price;
+    const totalDebtUsd = ((borrowRaw + existDebtRaw) / 10 ** toMeta.borrowToken.decimals) * newPrice;
+    const L = toMeta.collateralFactor / 1000 - 0.01;
+    const newLtv = colUsd > 0 ? totalDebtUsd / colUsd : 1;
+    if (newLtv > L) {
+      throw new HttpError(422, `new LTV ${(newLtv * 100).toFixed(1)}% above ceiling ${(L * 100).toFixed(0)}%`);
+    }
+    if (borrowRaw < toMeta.minimumBorrowing) throw new HttpError(422, "borrow below the vault minimum");
+    if (borrowRaw > toMeta.borrowable) throw new HttpError(422, "borrow above available liquidity");
+    if (debtUsd > stage.debtUsd * 1.2) throw new HttpError(422, "debt moved far beyond the plan — re-plan");
+    const built = await buildSwitchMoveTx({
+      fromVaultId: stage.fromVaultId,
+      fromPositionId: stage.fromPositionId,
+      toVaultId: stage.toVaultId,
+      toPositionId,
+      colRaw,
+      borrowRaw,
+    });
+    const simulation = await simulateOrFail(built.txB64);
+    return { tx: built.txB64, size: built.size, simulation };
+  }
+
+  // ---- loop shift: withdraw slack collateral, deposit + borrow on the new vault ----
+  if (stage.type === "switch-shift") {
+    const allPos = await fetchAllLendPositions();
+    // crucial in loop mode: tour 1 creates the target position (planned id 0) —
+    // later tours MUST reuse it, and its deposits must count toward capacity
+    const toPositionId = resolveTargetPositionId(allPos, stage.toVaultId, stage.toPositionId);
+    const [{ pos: fromPos, meta: fromMeta }, { pos: toPos, meta: toMeta }] = await Promise.all([
+      freshSwitchState(stage.fromVaultId, stage.fromPositionId),
+      freshSwitchState(stage.toVaultId, toPositionId),
+    ]);
+    if (!fromPos || !fromMeta || !toMeta) throw new HttpError(422, "switch position or vault not found");
+    const price = fromMeta.supplyToken.price;
+    const dec = fromMeta.supplyToken.decimals;
+    if (stage.closeout) {
+      if (fromPos.borrowRaw > 10) throw new HttpError(422, "closeout before the debt is fully repaid");
+      if (!(fromPos.supplyRaw > 0)) return { skip: true };
+      const built = await buildSwitchShiftTx({
+        fromVaultId: stage.fromVaultId,
+        fromPositionId: stage.fromPositionId,
+        toVaultId: stage.toVaultId,
+        toPositionId,
+        withdrawColRaw: fromPos.supplyRaw,
+        borrowRaw: 0,
+        closeout: true,
+      });
+      const simulation = await simulateOrFail(built.txB64);
+      return { tx: built.txB64, size: built.size, simulation };
+    }
+    const L = toMeta.collateralFactor / 1000 - 0.01;
+    const Lfrom = fromMeta.collateralFactor / 1000 - 0.01;
+    const colUnits = fromPos.supplyRaw / 10 ** dec;
+    const debtUsd = (fromPos.borrowRaw / 10 ** fromMeta.borrowToken.decimals) * (fromMeta.borrowToken.price || 1);
+    const colUsd = colUnits * price;
+    const slackUsd = colUsd - debtUsd / Lfrom;
+    if (!(slackUsd > 1)) {
+      if (!(fromPos.supplyRaw > 0)) return { skip: true };
+      throw new HttpError(422, "no withdrawable slack — position LTV too high");
+    }
+    // clamp the withdrawal to the fresh slack, capped near the plan
+    const wUsd = Math.min(slackUsd, stage.withdrawUsd * 1.05);
+    const withdrawColRaw = Math.floor((wUsd / price) * 10 ** dec);
+    if (withdrawColRaw <= 0) throw new HttpError(422, "nothing to withdraw");
+    // borrow: final tours cover the whole remaining debt; normal tours take the capacity
+    const newPrice = toMeta.borrowToken.price || 1;
+    const existColUsd = ((toPos?.supplyRaw ?? 0) / 10 ** dec) * price;
+    const existDebtUsd = ((toPos?.borrowRaw ?? 0) / 10 ** toMeta.borrowToken.decimals) * newPrice;
+    const capacityUsd = L * (existColUsd + wUsd) - existDebtUsd;
+    const bUsd = stage.final ? debtUsd * 1.005 : Math.min(capacityUsd, stage.borrowUsd * 1.05);
+    if (!(bUsd > 0)) throw new HttpError(422, "no borrow capacity on the target vault");
+    const borrowRaw = Math.floor((bUsd / newPrice) * 10 ** toMeta.borrowToken.decimals);
+    if (borrowRaw < toMeta.minimumBorrowing) throw new HttpError(422, "borrow below the vault minimum");
+    if (borrowRaw > toMeta.borrowable) throw new HttpError(422, "borrow above available liquidity");
+    const built = await buildSwitchShiftTx({
+      fromVaultId: stage.fromVaultId,
+      fromPositionId: stage.fromPositionId,
+      toVaultId: stage.toVaultId,
+      toPositionId,
+      withdrawColRaw,
+      borrowRaw,
+    });
+    const simulation = await simulateOrFail(built.txB64);
+    return { tx: built.txB64, size: built.size, simulation };
+  }
+
+  // ---- loop repay: swap the borrowed token back + repay the old debt ----
+  if (stage.type === "switch-repay") {
+    const [{ pos, meta }] = await Promise.all([freshSwitchState(stage.vaultId, stage.positionId)]);
+    if (!pos || !meta) throw new HttpError(422, "switch source position not found");
+    if (!(pos.borrowRaw > 0)) return { skip: true }; // debt already gone
+    const inStable = usdStable(stage.inSymbol);
+    if (!inStable) throw new HttpError(422, "bad repay input token");
+    const balRaw = await walletTokenBalanceRaw(connection, inStable.mint);
+    if (!(balRaw > 0)) throw new HttpError(422, `no ${stage.inSymbol} in the wallet — shift not done?`);
+    // swap input: the whole borrowed balance, capped near the plan
+    const capRaw = Math.round(stage.amountUsd * 1.05 * 10 ** inStable.decimals);
+    const inAmountRaw = Math.min(balRaw, capRaw);
+    const outStable = usdStable(stage.outSymbol);
+    if (!outStable) throw new HttpError(422, "bad repay output token");
+    const bps = slippageBpsFor(inStable.mint, outStable.mint, undefined) || 10;
+    const built = await buildSwitchRepayTx({
+      vaultId: stage.vaultId,
+      positionId: stage.positionId,
+      inMint: inStable.mint,
+      outMint: meta.borrowToken.address || outStable.mint,
+      inAmountRaw,
+      slippageBps: bps,
+      final: stage.final,
+    });
+    const out: BuiltTx[] = [];
+    for (const r of built) {
+      const simulation = await simulateOrFail(r.txB64, bps);
+      out.push({ tx: r.txB64, size: r.size, split: r.split, simulation });
+    }
+    return out.length === 1 ? out[0] : out;
+  }
+
+  throw new HttpError(422, "unsupported switch stage");
 }
 
 function validatedSignedTx(txB64: unknown): string {
