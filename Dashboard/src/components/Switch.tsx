@@ -39,6 +39,8 @@ interface SwitchOptions {
 }
 interface SwitchPlanResponse {
   mode: "seed" | "loop";
+  targetLtv: number | null;
+  rebalanceApplied: boolean;
   stages: PlanStage[];
   tours: number;
   positions: never[];
@@ -59,7 +61,8 @@ const stageDetail = (s: PlanStage) => {
     const what = s.baselineRaw != null ? `sweep ${s.inSymbol}` : `≈ ${s.amount.toFixed(2)} ${s.inSymbol}`;
     return `${what} → ${s.outSymbol}`;
   }
-  if (s.type === "switch-move") return `${s.debtSymbol} → ${s.newSymbol} · ≈ $${fmtNum(s.debtUsd, 0)}`;
+  if (s.type === "switch-move")
+    return `${s.debtSymbol} → ${s.newSymbol} · borrow ≈ $${fmtNum(s.borrowUsd ?? s.debtUsd, 0)}`;
   if (s.type === "switch-shift") {
     if (s.closeout) return "move remaining collateral";
     return `≈ $${fmtNum(s.withdrawUsd, 0)} collateral + borrow ≈ $${fmtNum(s.borrowUsd, 0)}`;
@@ -81,6 +84,7 @@ function Inner({
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [key, setKey] = useState<Key | null>(null);
   const [toVault, setToVault] = useState<SwitchOption | null>(null);
+  const [rebalance, setRebalance] = useState(true);
 
   const load = async () => {
     setLoading(true);
@@ -104,17 +108,24 @@ function Inner({
 
   const keyRef = useRef(key);
   const vaultRef = useRef<number | null>(null);
+  const rebalanceRef = useRef(rebalance);
   useEffect(() => {
     keyRef.current = key;
     vaultRef.current = toVault?.vaultId ?? null;
-  }, [key, toVault]);
+    rebalanceRef.current = rebalance;
+  }, [key, toVault, rebalance]);
 
   const r = useStageRunner({
     lsKey: LS_KEY,
-    runCtx: key && toVault ? `switch:${key}:${toVault.vaultId}` : "switch:none",
+    runCtx: key && toVault ? `switch:${key}:${toVault.vaultId}:${rebalance ? "reb" : "keep"}` : "switch:none",
     fetchPlan: async () => {
       if (!keyRef.current || vaultRef.current == null) return null;
-      return api({ action: "switch-plan", key: keyRef.current, toVaultId: vaultRef.current }) as Promise<any>;
+      return api({
+        action: "switch-plan",
+        key: keyRef.current,
+        toVaultId: vaultRef.current,
+        rebalance: rebalanceRef.current,
+      }) as Promise<any>;
     },
     onDone,
   });
@@ -302,6 +313,26 @@ function Inner({
         {r.planErr && <p className="text-xs text-danger">{r.planErr}</p>}
         {planMode && !planMode.error && cur && toVault && (
           <div className="mt-2 rounded-lg bg-card2/60 px-3 py-2 text-[11px]">
+            <label
+              className={`mb-1 flex items-center gap-2 ${planMode.mode === "loop" ? "opacity-60" : "cursor-pointer"}`}
+            >
+              <input
+                type="checkbox"
+                checked={rebalance && planMode.mode !== "loop"}
+                disabled={planMode.mode === "loop" || unfinished || r.running}
+                onChange={e => {
+                  rebalanceRef.current = e.target.checked; // synchronous — the re-plan reads it
+                  setRebalance(e.target.checked);
+                  // re-plan with the new setting — amounts/structure change
+                  setTimeout(() => void r.loadPlan(), 0);
+                }}
+                className="h-3.5 w-3.5 accent-accent"
+              />
+              <span>
+                Rebalance to target ({fmtPct(planMode.targetLtv ?? 0, 0)})
+                {planMode.mode === "loop" && <span className="text-muted"> — loop mode keeps the current LTV</span>}
+              </span>
+            </label>
             <div className="flex justify-between">
               <span className="text-muted">mode</span>
               <span className="font-semibold">

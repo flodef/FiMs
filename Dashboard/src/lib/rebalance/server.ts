@@ -1,4 +1,4 @@
-import { DANGER_RATIO, usdStable, type SpendCard, WALLET } from "../config.js";
+import { DANGER_RATIO, LTV_TARGETS, usdStable, type SpendCard, WALLET } from "../config.js";
 import { invalidateLastGood } from "../storage.js";
 import {
   buildEarnDepositTx,
@@ -594,12 +594,18 @@ export interface SwitchPlanResponse {
   colUsd: number;
   newLtv: number;
   seedNeededUsd: number;
+  targetLtv: number | null;
+  rebalanceApplied: boolean;
   error: string | null;
 }
 
 /** Fresh planner input → pure buildSwitchPlan. Amounts are re-derived at every
  *  stage build; the plan is display + structure only. */
-export async function switchPlanAction(key: RebalanceKey, toVaultId: number): Promise<SwitchPlanResponse> {
+export async function switchPlanAction(
+  key: RebalanceKey,
+  toVaultId: number,
+  rebalance = true,
+): Promise<SwitchPlanResponse> {
   const [vaults, positions, allPos, kamino] = await Promise.all([
     fetchLendVaultMeta(),
     fetchLendVaultPositions(),
@@ -655,6 +661,8 @@ export async function switchPlanAction(key: RebalanceKey, toVaultId: number): Pr
     },
     kaminoUsdg: kamino.amount,
     baselines: { oldTokenRaw, newTokenRaw, usdgRaw },
+    // the target is server-owned config — never trust a client-sent value
+    rebalanceTarget: rebalance ? (LTV_TARGETS[key] ?? undefined) : undefined,
   });
   return {
     mode: result.mode,
@@ -666,6 +674,8 @@ export async function switchPlanAction(key: RebalanceKey, toVaultId: number): Pr
     colUsd: result.colUsd,
     newLtv: result.newLtv,
     seedNeededUsd: result.seedNeededUsd,
+    targetLtv: LTV_TARGETS[key] ?? null,
+    rebalanceApplied: result.rebalanceApplied,
     error: result.error,
   };
 }
@@ -773,11 +783,20 @@ async function buildSwitchStage(stage: PlanStage): Promise<BuiltTx | BuiltTx[] |
     const debtUnits = fromPos.borrowRaw / 10 ** fromMeta.borrowToken.decimals;
     const debtUsd = debtUnits * (fromMeta.borrowToken.price || 1);
     const newPrice = toMeta.borrowToken.price || 1;
-    const borrowRaw = Math.ceil(((debtUsd / newPrice) * 10 ** toMeta.borrowToken.decimals * 1.0002) / 1);
     // adjust for existing target debt: total LTV after the move must stay under the ceiling
     const existDebtRaw = targetPos?.pos?.borrowRaw ?? 0;
     const existColRaw = targetPos?.pos?.supplyRaw ?? 0;
     const colUsd = ((colRaw + existColRaw) / 10 ** fromMeta.supplyToken.decimals) * fromMeta.supplyToken.price;
+    const existDebtUsd = (existDebtRaw / 10 ** toMeta.borrowToken.decimals) * newPrice;
+    // rebalance: the whole new position goes to the server-owned LTV target (fresh prices);
+    // otherwise the borrow covers the repaid debt (LTV preserved)
+    const target = stage.rebalance ? LTV_TARGETS[stage.key] : undefined;
+    const borrowUsd = target != null ? target * colUsd - existDebtUsd : debtUsd * 1.0002;
+    if (!(borrowUsd > 0)) throw new HttpError(422, "rebalance target below the existing target-vault debt");
+    if (stage.borrowUsd > 0 && Math.abs(borrowUsd - stage.borrowUsd) > stage.borrowUsd * 0.2) {
+      throw new HttpError(422, "borrow moved more than 20% from the plan — re-plan");
+    }
+    const borrowRaw = Math.ceil((borrowUsd / newPrice) * 10 ** toMeta.borrowToken.decimals);
     const totalDebtUsd = ((borrowRaw + existDebtRaw) / 10 ** toMeta.borrowToken.decimals) * newPrice;
     const L = toMeta.collateralFactor / 1000 - 0.01;
     const newLtv = colUsd > 0 ? totalDebtUsd / colUsd : 1;

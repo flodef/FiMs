@@ -169,8 +169,12 @@ export type PlanStage =
       newSymbol: string;
       /** display only — debt moved, in USD */
       debtUsd: number;
+      /** display/validation — planned borrow on the new vault, in USD */
+      borrowUsd: number;
       /** display only — LTV of the new position right after the move */
       newLtv: number;
+      /** seed mode: borrow to the LTV target instead of preserving the old LTV */
+      rebalance?: boolean;
       purpose?: "switch";
     }
   | {
@@ -866,6 +870,9 @@ export interface SwitchPlanInput {
   kaminoUsdg: number;
   /** wallet balances at plan time, raw units */
   baselines: { oldTokenRaw: number; newTokenRaw: number; usdgRaw: number };
+  /** seed mode only: borrow to this LTV target on the new vault instead of
+   *  preserving the old LTV — the sweeps perform the rebalance naturally */
+  rebalanceTarget?: number;
 }
 
 export interface SwitchPlanResult {
@@ -876,6 +883,8 @@ export interface SwitchPlanResult {
   colUsd: number;
   newLtv: number;
   seedNeededUsd: number;
+  /** seed mode with a rebalance target actually applied — loop always false */
+  rebalanceApplied: boolean;
   error: string | null;
 }
 
@@ -912,6 +921,7 @@ export function buildSwitchPlan(input: SwitchPlanInput): SwitchPlanResult {
     colUsd: 0,
     newLtv: 0,
     seedNeededUsd: 0,
+    rebalanceApplied: false,
     error,
   });
   if (from.vaultId === to.vaultId) return fail("source and target vaults are the same");
@@ -946,10 +956,25 @@ export function buildSwitchPlan(input: SwitchPlanInput): SwitchPlanResult {
   // ---------- SEED mode ----------
   const seedNeededUsd = debtUsd * SEED_BUFFER;
   if (kaminoUsdg >= seedNeededUsd) {
-    // borrow on the new vault = same LTV as before (B covers the repaid debt)
-    const bUsd = debtUsd;
+    // default: borrow covers the repaid debt (LTV preserved); with a rebalance
+    // target the whole new position (incl. an existing one) goes to target —
+    // the sweeps then perform the rebalance naturally
+    const existColUsd = ((to.existingColRaw ?? 0) / 10 ** from.colDecimals) * from.colPriceUsd;
+    const existDebtUsd = ((to.existingDebtRaw ?? 0) / 10 ** to.borrowDecimals) * to.borrowPriceUsd;
+    const rebalance = input.rebalanceTarget != null;
+    let bUsd = debtUsd;
+    if (rebalance) {
+      const target = input.rebalanceTarget!;
+      if (target > Math.min(L, Lfrom)) {
+        return fail(
+          `rebalance target ${(target * 100).toFixed(0)}% above the ceiling ${(Math.min(L, Lfrom) * 100).toFixed(0)}%`,
+        );
+      }
+      bUsd = target * (colUsd + existColUsd) - existDebtUsd;
+      if (!(bUsd > 0)) return fail("rebalance target below the existing target-vault debt — nothing to borrow");
+    }
     const bUnits = borrowUnits(bUsd);
-    const newLtv = bUsd / colUsd;
+    const newLtv = rebalance ? (bUsd + existDebtUsd) / (colUsd + existColUsd) : bUsd / colUsd;
     if (newLtv > L) return fail(`new LTV ${(newLtv * 100).toFixed(1)}% above ceiling ${(L * 100).toFixed(0)}%`);
     if (bUnits * 10 ** to.borrowDecimals < to.minimumBorrowing) {
       return fail(`borrow ${bUnits.toFixed(2)} ${to.borrowSymbol} below the vault minimum`);
@@ -983,7 +1008,7 @@ export function buildSwitchPlan(input: SwitchPlanInput): SwitchPlanResult {
         purpose: "switch",
       });
     }
-    stages.push({ type: "switch-move", ...move, debtUsd, newLtv, purpose: "switch" });
+    stages.push({ type: "switch-move", ...move, debtUsd, borrowUsd: bUsd, newLtv, rebalance, purpose: "switch" });
     // sweep proceeds back to USDG / Kamino
     if (!isUsdg(to.borrowSymbol)) {
       stages.push({
@@ -1015,11 +1040,21 @@ export function buildSwitchPlan(input: SwitchPlanInput): SwitchPlanResult {
     }
     stages.push({
       type: "kamino-deposit",
-      amountUsdg: kaminoUsdg,
+      amountUsdg: Math.max(0, seedNeededUsd - debtUsd + bUsd),
       baselineRaw: baselines.usdgRaw,
       purpose: "switch",
     });
-    return { mode: "seed", stages, tours: 1, debtUsd, colUsd, newLtv, seedNeededUsd, error: null };
+    return {
+      mode: "seed",
+      stages,
+      tours: 1,
+      debtUsd,
+      colUsd,
+      newLtv,
+      seedNeededUsd,
+      rebalanceApplied: rebalance,
+      error: null,
+    };
   }
 
   // ---------- LOOP mode ----------
@@ -1129,7 +1164,7 @@ export function buildSwitchPlan(input: SwitchPlanInput): SwitchPlanResult {
     });
   }
   const newLtv = newDebtUsd / Math.max(1e-9, newColUsd + colLeft);
-  return { mode: "loop", stages, tours, debtUsd, colUsd, newLtv, seedNeededUsd, error: null };
+  return { mode: "loop", stages, tours, debtUsd, colUsd, newLtv, seedNeededUsd, rebalanceApplied: false, error: null };
 }
 
 /** Volatile-pair slippage choices exposed in Settings (bps). */

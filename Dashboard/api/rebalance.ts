@@ -74,7 +74,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const key = body.key === "JupSOL" ? "JupSOL" : body.key === "JLP" ? "JLP" : null;
       const toVaultId = Number(body.toVaultId);
       if (!key || !Number.isFinite(toVaultId)) return sendJson(res, 400, { error: "bad key/toVaultId" });
-      return sendJson(res, 200, await switchPlanAction(key, toVaultId));
+      return sendJson(res, 200, await switchPlanAction(key, toVaultId, body.rebalance !== false));
     }
     if (action === "build") {
       if (!isStage(body.stage)) {

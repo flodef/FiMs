@@ -1035,6 +1035,83 @@ describe("buildSwitchPlan", () => {
     );
   });
 
+  test("rebalance target above current LTV: borrow more, newLtv = target", () => {
+    // current ltv ≈ 65.2%, target 0.65 is marginally below — use 0.70 to exceed
+    const r = buildSwitchPlan({ ...base, kaminoUsdg: 100_000, rebalanceTarget: 0.7 });
+    expect(r.error).toBeNull();
+    expect(r.rebalanceApplied).toBe(true);
+    const move = r.stages.find(s => s.type === "switch-move");
+    if (move?.type !== "switch-move") throw new Error("no move");
+    expect(move.borrowUsd).toBeCloseTo(0.7 * 115_000, 3);
+    expect(move.borrowUsd).toBeGreaterThan(75_000);
+    expect(move.rebalance).toBe(true);
+    expect(move.newLtv).toBeCloseTo(0.7, 6);
+    expect(r.newLtv).toBeCloseTo(0.7, 6);
+  });
+
+  test("rebalance target below current LTV: borrow less", () => {
+    const r = buildSwitchPlan({ ...base, kaminoUsdg: 100_000, rebalanceTarget: 0.5 });
+    expect(r.error).toBeNull();
+    const move = r.stages.find(s => s.type === "switch-move");
+    if (move?.type !== "switch-move") throw new Error("no move");
+    expect(move.borrowUsd).toBeCloseTo(0.5 * 115_000, 3);
+    expect(move.borrowUsd).toBeLessThan(75_000);
+    expect(move.newLtv).toBeCloseTo(0.5, 6);
+  });
+
+  test("rebalance target applies to the whole position incl. an existing target position", () => {
+    const r = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 100_000,
+      rebalanceTarget: 0.6,
+      to: {
+        ...base.to,
+        existingColRaw: 5_000e6, // 5k units × 4.6 = $23k collateral
+        existingDebtRaw: 10_000e6, // $10k debt
+      },
+    });
+    expect(r.error).toBeNull();
+    const move = r.stages.find(s => s.type === "switch-move");
+    if (move?.type !== "switch-move") throw new Error("no move");
+    // b = 0.6 × (115k + 23k) − 10k = 82.8k − 10k = 72.8k
+    expect(move.borrowUsd).toBeCloseTo(0.6 * (115_000 + 23_000) - 10_000, 3);
+    expect(move.newLtv).toBeCloseTo(0.6, 6);
+  });
+
+  test("loop mode ignores the target", () => {
+    const r = buildSwitchPlan({ ...base, kaminoUsdg: 0, rebalanceTarget: 0.65 });
+    expect(r.error).toBeNull();
+    expect(r.mode).toBe("loop");
+    expect(r.rebalanceApplied).toBe(false);
+    expect(r.stages.every(s => s.type !== "switch-move")).toBe(true);
+  });
+
+  test("rebalance borrow below minimumBorrowing fails", () => {
+    const r = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 100_000,
+      rebalanceTarget: 0.3, // 0.3 × 115k = 34.5k < min 100k
+      to: { ...base.to, minimumBorrowing: 100_000e6 },
+    });
+    expect(r.error).toMatch(/minimum/);
+  });
+
+  test("rebalance target above the ceiling fails", () => {
+    const r = buildSwitchPlan({ ...base, kaminoUsdg: 100_000, rebalanceTarget: 0.9 });
+    expect(r.error).toMatch(/ceiling/);
+  });
+
+  test("no target = old behaviour unchanged", () => {
+    const r = buildSwitchPlan({ ...base, kaminoUsdg: 100_000 });
+    expect(r.error).toBeNull();
+    expect(r.rebalanceApplied).toBe(false);
+    const move = r.stages.find(s => s.type === "switch-move");
+    if (move?.type !== "switch-move") throw new Error("no move");
+    expect(move.borrowUsd).toBeCloseTo(75_000, 3);
+    expect(move.rebalance).toBe(false);
+    expect(move.newLtv).toBeCloseTo(75_000 / 115_000, 6);
+  });
+
   test("loop slack uses the SOURCE vault collateral factor, not the target's", () => {
     // source cf 75% → slack = col − debt/0.74 per tour, smaller than with 85%
     const low = buildSwitchPlan({
