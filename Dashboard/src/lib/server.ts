@@ -69,7 +69,7 @@ async function withLastGood<T>(
   ttlMs = 0,
 ): Promise<SourceOutcome<T>> {
   const now = Date.now();
-  if (ttlMs > 0 && !lastGoodBypassed()) {
+  if (ttlMs > 0 && !(await lastGoodBypassed())) {
     const lg = await getLastGood<T>(source);
     if (lg && now - lg.at < ttlMs) return { data: lg.data, ok: true, stale: false, at: lg.at };
   }

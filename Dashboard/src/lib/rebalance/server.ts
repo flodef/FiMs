@@ -933,7 +933,7 @@ export async function sendAction(txB64: unknown): Promise<TxOutcome> {
   } finally {
     // Any executed stage changes on-chain positions — the dashboard cache must
     // not keep serving the pre-run snapshot for the rest of its TTL.
-    invalidateLastGood();
+    await invalidateLastGood();
   }
 }
 
@@ -942,6 +942,6 @@ export async function statusAction(txB64: unknown): Promise<TxOutcome> {
   try {
     return await statusTxAndConfirm(validatedSignedTx(txB64));
   } finally {
-    invalidateLastGood();
+    await invalidateLastGood();
   }
 }

@@ -105,11 +105,22 @@ export async function setLastGood(source: string, data: unknown): Promise<void> 
  * Drop every cached lastGood entry — called after wallet transactions execute
  * (rebalance / top-up / restore) so the next dashboard read refetches live
  * positions instead of serving the pre-execution snapshot for the rest of the
- * TTL window. Memory only — Neon is never involved.
+ * TTL window.
  */
 let lastGoodBypassUntil = 0;
 
-export function invalidateLastGood(): void {
+// The bypass timestamp is durable: on serverless, the instance executing the
+// transaction is rarely the only warm one, and sibling instances would keep
+// serving the pre-tx snapshot for the rest of the TTL. The write is rare
+// (user-driven executions only) — exactly what durable writes are for.
+const BYPASS_KV_KEY = "lastgood:bypass-until";
+let bypassMirrorUntil = 0;
+let bypassMirrorCheckedAt = 0;
+// Reads hit Neon at most once per mirror window per instance — and only while
+// someone is actually reading the dashboard.
+const BYPASS_MIRROR_TTL_MS = 20_000;
+
+export async function invalidateLastGood(): Promise<void> {
   for (const key of [...kvMem.keys()]) {
     if (key.startsWith(LASTGOOD_PREFIX)) kvMem.delete(key);
   }
@@ -119,11 +130,28 @@ export function invalidateLastGood(): void {
   // actually refetches — otherwise the stale refetch would be cached again
   // for the whole TTL and the user thinks the transaction did nothing.
   lastGoodBypassUntil = Date.now() + 180_000;
+  bypassMirrorUntil = lastGoodBypassUntil;
+  bypassMirrorCheckedAt = Date.now();
+  await kvWriteDurable(BYPASS_KV_KEY, lastGoodBypassUntil).catch(() => {});
 }
 
-/** True while the post-execution grace window is active: skip TTL cache hits. */
-export function lastGoodBypassed(): boolean {
-  return Date.now() < lastGoodBypassUntil;
+/** True while the post-execution grace window is active: skip TTL cache hits.
+ *  Checks the durable timestamp written by whichever instance executed the
+ *  transaction, mirrored in memory so the read path costs Neon at most one
+ *  small query per mirror window. */
+export async function lastGoodBypassed(): Promise<boolean> {
+  const now = Date.now();
+  if (now < lastGoodBypassUntil) return true;
+  if (now - bypassMirrorCheckedAt > BYPASS_MIRROR_TTL_MS) {
+    bypassMirrorCheckedAt = now;
+    try {
+      const v = await kvGet(BYPASS_KV_KEY);
+      if (typeof v === "number") bypassMirrorUntil = v;
+    } catch {
+      /* transient — retried on the next window */
+    }
+  }
+  return now < Math.max(lastGoodBypassUntil, bypassMirrorUntil);
 }
 
 let pushSubsCache: string[] | null = null;
