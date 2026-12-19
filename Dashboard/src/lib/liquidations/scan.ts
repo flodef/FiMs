@@ -1,7 +1,7 @@
 /**
  * Server-side scanning orchestration for liquidation reconstruction.
- * Heavy read-only RPC work — results are cached (memory + durable KV) and
- * refreshed in the background; the API never scans synchronously.
+ * Heavy read-only RPC work — results are cached (memory + durable KV), and
+ * refreshes are incremental so they can complete inside an API invocation.
  */
 import { PublicKey } from "@solana/web3.js";
 import BN from "bn.js";
@@ -17,6 +17,7 @@ import {
 } from "./engine.js";
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const FETCH_TIMEOUT_MS = 15_000;
 
 interface RpcResponse<T = unknown> {
   result?: T;
@@ -32,6 +33,7 @@ export async function rpcBatch(calls: [string, unknown[]][], url: string, retrie
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(calls.map(([method, params], i) => ({ jsonrpc: "2.0", id: i, method, params }))),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       const parsed = JSON.parse(await res.text());
       if (Array.isArray(parsed) && parsed.length === calls.length) return parsed as RpcResponse[];
@@ -277,6 +279,7 @@ export async function scanOperates(
       await sleep(400);
     }
   }
+  if (missing.length) throw new Error(`wallet transaction fetch failed for ${missing.length} tx`);
   // resolve tick numbers from finalTick accounts
   const tickAddrs = [...new Set(operates.map(o => o.finalTickAddr).filter(Boolean))] as string[];
   const tickOf = new Map<string, number>();
@@ -310,17 +313,24 @@ interface EnhancedTx {
  * winning liquidation txs reference tick accounts. The RPC-only scan only ever
  * saw failed liquidator spam.
  */
-export async function scanEnhancedTxs(addr: string, apiKey: string, maxPages = 4): Promise<EnhancedTx[]> {
+export async function scanEnhancedTxs(
+  addr: string,
+  apiKey: string,
+  maxPages = 4,
+  untilSig?: string,
+): Promise<EnhancedTx[]> {
   const out: EnhancedTx[] = [];
   let before: string | undefined;
   const seen = new Set<string>();
-  for (let page = 0; page < maxPages; page++) {
-    const url = `https://api.helius.xyz/v0/addresses/${addr}/transactions?api-key=${apiKey}&limit=100${before ? `&before=${before}` : ""}`;
+  let hitUntil = false;
+  for (let page = 0; page < maxPages && !hitUntil; page++) {
+    const until = untilSig ? `&until=${encodeURIComponent(untilSig)}` : "";
+    const url = `https://api.helius.xyz/v0/addresses/${addr}/transactions?api-key=${apiKey}&limit=100${until}${before ? `&before=${before}` : ""}`;
     let batch: EnhancedTx[] | null = null;
     for (let a = 0; a < 4 && !batch; a++) {
       if (a) await sleep(1200 * a);
       try {
-        const res = await fetch(url);
+        const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
         const parsed = JSON.parse(await res.text());
         if (Array.isArray(parsed)) batch = parsed as EnhancedTx[];
       } catch {
@@ -329,12 +339,16 @@ export async function scanEnhancedTxs(addr: string, apiKey: string, maxPages = 4
     }
     if (!batch?.length) break;
     for (const t of batch) {
+      if (untilSig && t.signature === untilSig) {
+        hitUntil = true;
+        break;
+      }
       if (!seen.has(t.signature)) {
         seen.add(t.signature);
         out.push(t);
       }
     }
-    if (batch.length < 100) break;
+    if (hitUntil || batch.length < 100) break;
     before = batch[batch.length - 1].signature;
     await sleep(200);
   }
@@ -351,12 +365,12 @@ export async function scanTickLiquidations(
 ): Promise<{ liquidations: TickLiquidation[]; newestSigs: Record<string, string> }> {
   const apiKey = new URL(url).searchParams.get("api-key") ?? "";
   // Phase 1 — discover candidate liquidation txs via the enhanced API.
-  // Watermarks are second-precision timestamps here (enhanced paging is
-  // signature-based, so we filter client-side — cheap: ticks are quiet).
+  // Watermark signatures bound the scan server-side (`until`); the client-side
+  // filter below stays as a guard against inclusive/legacy endpoint behavior.
   const candidates = new Map<string, { time: number; ticks: { tick: number; vaultId: number; addr: string }[] }>();
   const newestSigs: Record<string, string> = {};
   await pooled(tickAddrs, 4, async t => {
-    const txs = await scanEnhancedTxs(t.addr, apiKey);
+    const txs = await scanEnhancedTxs(t.addr, apiKey, 4, tickWatermarks?.[t.addr]);
     if (txs.length) newestSigs[t.addr] = txs[0].signature;
     const wmSig = tickWatermarks?.[t.addr];
     // find the watermark tx position — everything newer counts
@@ -452,6 +466,7 @@ export async function scanTickLiquidations(
       await sleep(400);
     }
   }
+  if (missing.length) throw new Error(`liquidation transaction fetch failed for ${missing.length} tx`);
   out.sort((a, b) => a.time - b.time);
   return { liquidations: out, newestSigs };
 }

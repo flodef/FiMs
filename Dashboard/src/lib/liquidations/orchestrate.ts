@@ -1,12 +1,13 @@
 /**
  * Full liquidation-scan orchestration + result shaping.
- * Runs in the background server-side; results are memory-cached only
- * (regenerateable — no Neon writes, per the memory-first doctrine).
+ * Results are memory-cached per instance and scan artifacts are persisted in
+ * Neon KV so later invocations only fetch incremental history.
  */
 import {
   attributeLiquidations,
   groupByPosition,
   type AttributedLiquidation,
+  type PositionFlow,
   type PositionOp,
   type TickLiquidation,
 } from "./engine.js";
@@ -72,17 +73,19 @@ interface ApiPosition {
   borrow: string;
 }
 
-async function fetchApiPositions(wallet: string): Promise<ApiPosition[]> {
+async function fetchApiPositions(wallet: string): Promise<ApiPosition[] | null> {
   for (let a = 0; a < 3; a++) {
     if (a) await sleep(1000 * a);
     try {
-      const res = await fetch(`https://api.jup.ag/lend/v1/borrow/positions?users=${wallet}`);
+      const res = await fetch(`https://api.jup.ag/lend/v1/borrow/positions?users=${wallet}`, {
+        signal: AbortSignal.timeout(10_000),
+      });
       if (res.ok) return (await res.json()) as ApiPosition[];
     } catch {
       /* retry */
     }
   }
-  return [];
+  return null;
 }
 
 /** Cluster attributed events by time proximity (2h) — cascades split across many txs. */
@@ -113,6 +116,23 @@ export function filterOccupied(
     for (const iv of intervals) if (l.time >= iv.start && l.time < iv.end) cur = iv.tick;
     return cur != null && l.hitTicks.includes(cur);
   });
+}
+
+/**
+ * Tick accounts whose occupancy intervals overlap `since`. Incremental scans do
+ * not need to query older ticks: a liquidation there can no longer affect the
+ * position, and earlier occupancy was already covered by the previous scan.
+ */
+export function tickPathActiveSince(flow: PositionFlow, since: number): { tick: number; addr: string }[] {
+  const activeTicks = new Set<number>();
+  const sorted = [...flow.ops].sort((a, b) => a.time - b.time);
+  for (let i = 0; i < sorted.length; i++) {
+    const op = sorted[i];
+    if (op.tick == null) continue;
+    const end = sorted[i + 1]?.time ?? Infinity;
+    if (end >= since) activeTicks.add(op.tick);
+  }
+  return flow.tickPath.filter(t => activeTicks.has(t.tick));
 }
 
 export interface ScanArtifacts {
@@ -159,6 +179,7 @@ export async function runScan(
 
   const flows = groupByPosition(operates);
   const apiPositions = await fetchApiPositions(wallet);
+  if (!apiPositions) throw new Error("jupiter positions fetch failed");
 
   // --- tick liquidations (incremental, per-vault) ---
   const liqKey = (l: TickLiquidation) => `${l.sig}:${l.vaultId}`;
@@ -166,7 +187,7 @@ export async function runScan(
   const liquidations = [...(prior?.liquidations ?? [])];
   const tickWatermarks: Record<string, string> = { ...(prior?.tickWatermarks ?? {}) };
 
-  // collect all tick addrs across active positions first — one scan per vault
+  // collect active positions first — liquidation scans then run per vault
   const active: {
     vaultId: number;
     cfg: (typeof SCAN_VAULTS)[number];
@@ -183,8 +204,12 @@ export async function runScan(
     if (!flow) continue;
     active.push({ vaultId, cfg, apiPos, flow });
   }
+  // Prior scans already covered historical occupancy. Query only ticks occupied
+  // since then (with a one-hour overlap for scan-duration/clock slack); a later
+  // liquidation in an older tick cannot affect the position anymore.
+  const scanSince = Math.max(0, (prior?.scannedAt ?? 0) - 3600);
   for (const { vaultId, cfg, flow } of active) {
-    const tickAddrs = flow.tickPath.map(t => ({ addr: t.addr, tick: t.tick, vaultId }));
+    const tickAddrs = tickPathActiveSince(flow, scanSince).map(t => ({ addr: t.addr, tick: t.tick, vaultId }));
     const { liquidations: newLiqs, newestSigs } = await scanTickLiquidations(
       tickAddrs,
       cfg.debtMint,
@@ -246,7 +271,7 @@ export async function runScan(
 }
 
 // ---------------------------------------------------------------------------
-// Memory-only cache + background scanning
+// Instance memory cache + durable incremental-scan artifacts
 // ---------------------------------------------------------------------------
 
 const STALE_AFTER_S = 12 * 3600;
@@ -260,45 +285,51 @@ let cached: LiquidationsResult | null = null;
 let artifacts: ScanArtifacts | null = null;
 let scanning = false;
 let lastError: string | null = null;
-let coldLoaded = false;
+let hydration: Promise<void> | null = null;
 
 /** Cold-start hydration: scan artifacts + last result survive restarts/deploys. */
-async function hydrate(): Promise<void> {
-  if (coldLoaded) return;
-  coldLoaded = true;
-  try {
-    const v = (await kvRead(KV_KEY)) as ScanStore | null;
-    if (v?.result?.positions && !cached) cached = v.result;
-    if (v?.artifacts?.operates && !artifacts) artifacts = v.artifacts;
-    if (!artifacts) {
-      // legacy v2 artifacts: operates/watermark are still valid history, but the
-      // liquidation entries predate the enhanced-API discovery + v1-tx fix (they
-      // are mostly failed liquidator spam) — salvage operates only, rescan ticks.
-      const legacy = (await kvRead(KV_KEY_LEGACY)) as ScanStore | null;
-      if (legacy?.artifacts?.operates) {
-        artifacts = {
-          version: 2,
-          scannedAt: 0,
-          walletWatermark: legacy.artifacts.walletWatermark ?? null,
-          tickWatermarks: {},
-          operates: legacy.artifacts.operates,
-          liquidations: [],
-        };
+function hydrate(): Promise<void> {
+  hydration ??= (async () => {
+    try {
+      const v = (await kvRead(KV_KEY)) as ScanStore | null;
+      if (v?.result?.positions && !cached) cached = v.result;
+      if (v?.artifacts?.operates && !artifacts) artifacts = v.artifacts;
+      if (!artifacts) {
+        // legacy v2 artifacts: operates/watermark are still valid history, but the
+        // liquidation entries predate the enhanced-API discovery + v1-tx fix (they
+        // are mostly failed liquidator spam) — salvage operates only, rescan ticks.
+        const legacy = (await kvRead(KV_KEY_LEGACY)) as ScanStore | null;
+        if (legacy?.artifacts?.operates) {
+          artifacts = {
+            version: 2,
+            scannedAt: 0,
+            walletWatermark: legacy.artifacts.walletWatermark ?? null,
+            tickWatermarks: {},
+            operates: legacy.artifacts.operates,
+            liquidations: [],
+          };
+        }
       }
+    } catch {
+      /* memory-only fallback */
     }
-  } catch {
-    /* memory-only fallback */
-  }
+  })();
+  return hydration;
 }
 
-export function liquidationsCache(): { result: LiquidationsResult | null; scanning: boolean; error: string | null } {
-  void hydrate();
+export async function liquidationsCache(): Promise<{
+  result: LiquidationsResult | null;
+  scanning: boolean;
+  error: string | null;
+}> {
+  await hydrate();
   return { result: cached, scanning, error: lastError };
 }
 
 export async function refreshLiquidations(wallet: string, heliusUrl: string, force = false): Promise<void> {
   if (scanning) return;
   await hydrate();
+  if (scanning) return;
   if (!force && cached && Date.now() / 1000 - cached.scannedAt < STALE_AFTER_S) return;
   scanning = true;
   try {
@@ -307,8 +338,9 @@ export async function refreshLiquidations(wallet: string, heliusUrl: string, for
     artifacts = out.artifacts;
     lastError = null;
     // one durable write per scan (≤4/day) — the artifacts make every later scan
-    // incremental; history is never re-fetched.
-    kvWriteDurable(KV_KEY, { result: cached, artifacts } satisfies ScanStore).catch(() => {});
+    // incremental; history is never re-fetched. Await it: serverless instances
+    // can freeze as soon as the response flushes, discarding fire-and-forget writes.
+    await kvWriteDurable(KV_KEY, { result: cached, artifacts } satisfies ScanStore).catch(() => {});
   } catch (e) {
     lastError = e instanceof Error ? e.message : String(e);
   } finally {

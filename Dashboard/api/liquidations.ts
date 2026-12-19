@@ -3,32 +3,35 @@ import { liquidationsCache, refreshLiquidations } from "../src/lib/liquidations/
 import { WALLET } from "../src/lib/config.js";
 import { heliusUrl } from "../src/lib/rebalance/live.js";
 
-export const config = { maxDuration: 30 };
+export const config = { maxDuration: 300 };
 
 /**
- * GET /api/liquidations — serves the memory-cached reconstruction, triggering
- * a background scan when stale/missing. The scan is minutes of Helius RPC, so
- * the first response is usually `{ scanning: true }` — the UI polls.
- * Memory-only cache: the result is regenerateable, no Neon writes.
+ * GET /api/liquidations — serves the cached reconstruction after hydrating it
+ * from Neon KV, awaiting an incremental scan when stale/missing. Serverless
+ * invocations cannot finish fire-and-forget work after the response flushes;
+ * scans are watermark-incremental, so steady-state refreshes fit in the request.
  */
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== "GET") return sendJson(res, 405, { error: "GET only" });
   if (!requireAuth(req, res)) return;
-  const { result, scanning, error } = liquidationsCache();
-  if ((!result || Date.now() / 1000 - result.scannedAt > 12 * 3600) && !scanning) {
+  let state = await liquidationsCache();
+  let startError: string | null = null;
+  if ((!state.result || Date.now() / 1000 - state.result.scannedAt > 12 * 3600) && !state.scanning) {
     try {
-      void refreshLiquidations(WALLET, heliusUrl());
-    } catch {
-      /* helius key missing — reported below */
+      await refreshLiquidations(WALLET, heliusUrl());
+    } catch (e) {
+      startError = e instanceof Error ? e.message : String(e);
     }
+    state = await liquidationsCache();
   }
+  const { result, scanning, error } = state;
   if (!result) {
     return sendJson(res, 200, {
       scanning: scanning || undefined,
-      error: scanning ? undefined : (error ?? "scan not started"),
+      error: scanning ? undefined : (error ?? startError ?? "scan not started"),
     });
   }
-  return sendJson(res, 200, { ...result, scanning: scanning || undefined, error: error ?? undefined });
+  return sendJson(res, 200, { ...result, scanning: scanning || undefined, error: error ?? startError ?? undefined });
 }
 
 /** Fire the first scan at server startup so the popup never waits cold. */

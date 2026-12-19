@@ -2,7 +2,7 @@ import { dbReady, offchainSet } from "../src/lib/storage.js";
 import { validateOffchain } from "../src/lib/offchain.js";
 import { readBody, requireAuth, sendJson, type VercelRequest, type VercelResponse } from "./_lib.js";
 
-export const maxDuration = 10;
+export const config = { maxDuration: 10 };
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== "PUT") return sendJson(res, 405, { error: "method not allowed" });

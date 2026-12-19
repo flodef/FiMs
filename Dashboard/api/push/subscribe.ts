@@ -1,7 +1,7 @@
 import { pushSubsAdd, pushSubsAll, pushSubsRemove } from "../../src/lib/storage.js";
 import { readBody, requireAuth, sendJson, sendTestPush, type VercelRequest, type VercelResponse } from "../_lib.js";
 
-export const maxDuration = 15;
+export const config = { maxDuration: 15 };
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (!requireAuth(req, res)) return;

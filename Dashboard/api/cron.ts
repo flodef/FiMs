@@ -4,7 +4,7 @@ import { fetchInputs } from "../src/lib/server.js";
 import { getAlertState, setAlertState } from "../src/lib/storage.js";
 import { sendJson, sendMail, sendPush, type PushResult, type VercelRequest, type VercelResponse } from "./_lib.js";
 
-export const maxDuration = 60;
+export const config = { maxDuration: 60 };
 
 const DANGER_RESEND_MS = 60 * 60 * 1000;
 

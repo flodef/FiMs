@@ -8,6 +8,8 @@ import {
   type VercelResponse,
 } from "./_lib.js";
 
+export const config = { maxDuration: 10 };
+
 export default function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
   if (!serverConfigured()) return sendJson(res, 500, { error: "server not configured" });

@@ -9,7 +9,7 @@ import {
 import type { TrackedKind } from "../src/lib/types.js";
 import { readBody, requireAuth, sendJson, type VercelRequest, type VercelResponse } from "./_lib.js";
 
-export const maxDuration = 15;
+export const config = { maxDuration: 15 };
 
 const KINDS = new Set<TrackedKind>(["manual", "jupiter", "kamino"]);
 const B58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;

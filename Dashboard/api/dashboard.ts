@@ -1,7 +1,7 @@
 import { fetchInputs } from "../src/lib/server.js";
 import { sendJson, requireAuth, type VercelRequest, type VercelResponse } from "./_lib.js";
 
-export const maxDuration = 30;
+export const config = { maxDuration: 30 };
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });

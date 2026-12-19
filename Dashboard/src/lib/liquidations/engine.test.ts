@@ -8,7 +8,7 @@ import {
   type PositionOp,
   type TickLiquidation,
 } from "./engine";
-import { clusterEvents, filterOccupied } from "./orchestrate";
+import { clusterEvents, filterOccupied, tickPathActiveSince } from "./orchestrate";
 
 /** Build a base64 `Program data:` log line for a LogOperate event (108 bytes). */
 function operateLog(nftId: number, col: bigint, debt: bigint): string {
@@ -101,6 +101,16 @@ describe("filterOccupied + clusterEvents", () => {
     expect(out.map(l => l.time)).toEqual([150, 250]);
     expect(out).toHaveLength(2);
     expect(out[0].hitTicks).toEqual([900]);
+  });
+  it("limits incremental scans to ticks whose occupancy overlaps the scan watermark", () => {
+    const flowOps: PositionOp[] = [
+      { sig: "a", time: 100, nftId: 1, vaultId: 50, col: 1, debt: 0, tick: 900, finalTickAddr: "T1" },
+      { sig: "b", time: 200, nftId: 1, vaultId: 50, col: 0, debt: 0, tick: 800, finalTickAddr: "T2" },
+    ];
+    const flow = groupByPosition(flowOps).get("50/1");
+    expect(tickPathActiveSince(flow!, 0).map(t => t.addr)).toEqual(["T1", "T2"]);
+    expect(tickPathActiveSince(flow!, 150).map(t => t.addr)).toEqual(["T1", "T2"]);
+    expect(tickPathActiveSince(flow!, 250).map(t => t.addr)).toEqual(["T2"]);
   });
   it("clusters events within the gap window", () => {
     const evs = [

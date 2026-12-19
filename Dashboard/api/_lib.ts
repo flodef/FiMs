@@ -121,9 +121,15 @@ export interface PushResult {
   errors: string[];
 }
 
+const OUTBOUND_TIMEOUT_MS = 10_000;
+
 async function pushOne(sub: webpush.PushSubscription, payload: string): Promise<void> {
   // TTL 1 h + high urgency: delivered promptly even when the app is closed / phone dozing
-  await webpush.sendNotification(sub, payload, { TTL: 3600, urgency: "high" });
+  await webpush.sendNotification(sub, payload, {
+    TTL: 3600,
+    urgency: "high",
+    timeout: OUTBOUND_TIMEOUT_MS,
+  });
 }
 
 export async function sendPush(title: string, body: string, url = "/"): Promise<PushResult> {
@@ -176,6 +182,10 @@ export async function sendMail(subject: string, text: string): Promise<{ sent: b
       port,
       secure: port === 465,
       auth: { user: SMTP_USER, pass: SMTP_PASS },
+      connectionTimeout: OUTBOUND_TIMEOUT_MS,
+      greetingTimeout: OUTBOUND_TIMEOUT_MS,
+      socketTimeout: OUTBOUND_TIMEOUT_MS,
+      dnsTimeout: 5_000,
     });
     await transporter.sendMail({ from: SMTP_FROM || SMTP_USER, to: ALERT_EMAIL, subject, text });
     return { sent: true };
