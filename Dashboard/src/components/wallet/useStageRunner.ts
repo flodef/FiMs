@@ -197,6 +197,10 @@ export function useStageRunner(opts: {
   }, [plan, states, runStart]);
 
   const unfinished = runStart != null && states.some(s => s.status !== "confirmed");
+  // nothing provably on-chain (no confirmed stage, no broadcast pending tx) —
+  // discarding such a run loses nothing, so input changes may auto-discard it
+  // instead of silently refusing to re-plan
+  const unfinishedClean = unfinished && states.every(s => s.status !== "confirmed" && !s.pendingTx);
   const wrongWallet = connected && publicKey && publicKey.toBase58() !== WALLET;
 
   /** Poll `status` until the tx reaches a terminal state (never returns "pending"). */
@@ -438,6 +442,7 @@ export function useStageRunner(opts: {
     states,
     running,
     unfinished,
+    unfinishedClean,
     wrongWallet,
     connected,
     connecting,

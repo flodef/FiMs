@@ -77,6 +77,7 @@ function Inner({
 
   const r = useStageRunner({
     lsKey: LS_KEY,
+    runCtx: `${source}:${card}`,
     fetchPlan: async () => {
       const u = usdtRef.current;
       if (!Number.isFinite(u) || u < 1) return null;
@@ -92,17 +93,32 @@ function Inner({
   });
   const { plan, states, unfinished, loadPlan } = r;
 
-  // re-plan (debounced) when the amount/source changes — skipped while a run is unfinished
+  // re-plan (debounced) when the amount/source/card changes. An unfinished run
+  // normally freezes the plan (its stages are mid-flight) — but a run with
+  // nothing on-chain (e.g. failed at simulation) is pure bookkeeping: discard
+  // it and re-plan rather than silently ignoring the input change. When funds
+  // may be mid-flight, surface why the inputs no longer re-plan.
   const usdtKey = Number.isFinite(usdt) ? Math.round(usdt * 100) / 100 : usdt;
   const firstRun = useRef(true);
+  const [runBlocksInputs, setRunBlocksInputs] = useState(false);
   useEffect(() => {
     if (firstRun.current) {
       firstRun.current = false;
       return;
     }
-    if (unfinished) return;
-    const t = setTimeout(() => void loadPlan(), 400);
+    const t = setTimeout(() => {
+      if (unfinished) {
+        if (r.unfinishedClean) r.discard();
+        else setRunBlocksInputs(true);
+        return;
+      }
+      setRunBlocksInputs(false);
+      void loadPlan();
+    }, 400);
     return () => clearTimeout(t);
+    // r.discard/r.unfinishedClean are read through `r` on purpose — discard is
+    // not memoized in the runner, and the effect must only fire on input changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [usdtKey, source, card, unfinished, loadPlan]);
 
   const walletReady = r.connected && !r.wrongWallet && r.canSign;
@@ -168,6 +184,11 @@ function Inner({
             </button>
           ))}
         </div>
+        {runBlocksInputs && (
+          <p className="mt-1 text-[11px] text-warn">
+            Inputs locked by the unfinished run below — Discard it to re-plan with new inputs.
+          </p>
+        )}
         {Number.isFinite(usdt) && usdt >= 1 && usdt > 10_000 && (
           <p className="mt-1 text-[11px] text-danger">Max 10,000 USDT per top-up</p>
         )}
