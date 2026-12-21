@@ -1,5 +1,6 @@
 import { DANGER_RATIO, LTV_TARGETS, usdStable, type SpendCard, WALLET } from "../config.js";
-import { invalidateLastGood } from "../storage.js";
+import { invalidateLastGood, kvRead, kvWriteDurable } from "../storage.js";
+import { LEND_POSITIONS_KV_KEY, mergeLendPositions } from "./positions-cache.js";
 import {
   buildEarnDepositTx,
   buildEarnWithdrawTx,
@@ -649,11 +650,17 @@ async function solPriceUsd(): Promise<number | null> {
 
 /** Vaults the position of `key` could switch to — same collateral, allowlisted stable. */
 export async function switchOptionsAction(key: RebalanceKey): Promise<SwitchOptions> {
-  const [vaults, positions, allPos] = await Promise.all([
+  const [vaults, positions, allPos, posCached] = await Promise.all([
     fetchLendVaultMeta(),
     fetchLendVaultPositions().catch(() => []),
     fetchAllLendPositions().catch(() => []),
+    kvRead(LEND_POSITIONS_KV_KEY).catch(() => null),
   ]);
+  const { merged: knownPositions, discovered } = mergeLendPositions(
+    (posCached ?? {}) as Record<string, number>,
+    allPos,
+  );
+  if (discovered) void kvWriteDurable(LEND_POSITIONS_KV_KEY, knownPositions).catch(() => {});
   const mine = positions.filter(p => p.key === key && p.debt > 0);
   mine.sort((a, b) => b.debt - a.debt);
   const cur = mine[0] ?? null;
@@ -661,7 +668,7 @@ export async function switchOptionsAction(key: RebalanceKey): Promise<SwitchOpti
   const options: SwitchOption[] = vaults
     .filter(v => v.supplyToken.symbol === key && usdStable(v.borrowToken.symbol) != null)
     .map(v => {
-      const existing = allPos.find(p => p.vaultId === v.id);
+      const existing = knownPositions[String(v.id)];
       const stable = usdStable(v.borrowToken.symbol)!;
       return {
         vaultId: v.id,
@@ -671,7 +678,7 @@ export async function switchOptionsAction(key: RebalanceKey): Promise<SwitchOpti
         collateralFactor: v.collateralFactor / 1000,
         borrowable: v.borrowable,
         minimumBorrowing: v.minimumBorrowing,
-        existingPositionId: existing?.positionId ?? 0,
+        existingPositionId: existing ?? 0,
         risk: RISKY_STABLES[stable.symbol],
       };
     })

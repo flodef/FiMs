@@ -1167,11 +1167,20 @@ export async function fetchAllLendPositions(): Promise<
     borrowSymbol: string;
   }[]
 > {
-  const res = await fetch(`${JUP_LEND_API}/borrow/positions?users=${WALLET}`, {
-    headers: { "x-api-key": jupKey() },
-    signal: AbortSignal.timeout(FETCH_MS),
-  });
-  if (!res.ok) throw new Error(`jupiter lend positions → HTTP ${res.status}`);
+  let res: Response | null = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise(r => setTimeout(r, 1200 * attempt));
+    try {
+      res = await fetch(`${JUP_LEND_API}/borrow/positions?users=${WALLET}`, {
+        headers: { "x-api-key": jupKey() },
+        signal: AbortSignal.timeout(FETCH_MS),
+      });
+      if (res.ok) break;
+    } catch {
+      /* retried */
+    }
+  }
+  if (!res?.ok) throw new Error(`jupiter lend positions → HTTP ${res?.status ?? "fetch failed"}`);
   const data: any = await res.json();
   const list: any[] = Array.isArray(data) ? data : (data?.positions ?? data?.data ?? []);
   return list.map(pos => ({
