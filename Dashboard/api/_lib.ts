@@ -1,7 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import nodemailer from "nodemailer";
 import webpush from "web-push";
-import { ALERT_EMAIL } from "../src/lib/config.js";
+import { ALERT_EMAILS } from "../src/lib/config.js";
 
 export interface VercelRequest {
   method?: string;
@@ -187,7 +187,7 @@ export async function sendMail(subject: string, text: string): Promise<{ sent: b
       socketTimeout: OUTBOUND_TIMEOUT_MS,
       dnsTimeout: 5_000,
     });
-    await transporter.sendMail({ from: SMTP_FROM || SMTP_USER, to: ALERT_EMAIL, subject, text });
+    await transporter.sendMail({ from: SMTP_FROM || SMTP_USER, to: ALERT_EMAILS, subject, text });
     return { sent: true };
   } catch (e: any) {
     return { sent: false, reason: String(e?.message ?? e) };

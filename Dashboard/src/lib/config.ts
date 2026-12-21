@@ -87,7 +87,9 @@ export const FETCH_TIMEOUT_MS = 8000;
 export const DEFI_TIMEOUT_MS = 20000;
 
 /** Danger-alert e-mail recipient (cron) */
-export const ALERT_EMAIL = "flodef@pm.me";
+/** Danger-alert recipients: pm.me = instant Proton-app push on the phone;
+ *  flo@fims.fi = OVH mailbox watched by tidy-quest (push within ~15 min) + archive. */
+export const ALERT_EMAILS = ["flodef@pm.me", "flo@fims.fi"];
 
 /** Borrow-rate alert ceiling (APY fraction) — normal stable borrow sits at 4-5%;
  *  7% means the carry is dead (promo ended or liquidity crunch) and switching
