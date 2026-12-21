@@ -22,7 +22,8 @@ interface SwitchOption {
   borrowable: number;
   minimumBorrowing: number;
   existingPositionId: number;
-  risk?: string;
+  rateStats?: { min: number; max: number; mean: number; since?: string };
+  riskMeta?: { inception?: string; delegate?: boolean; note?: string };
   cost?: SwitchCost | null;
 }
 interface SwitchOptions {
@@ -242,8 +243,12 @@ function Inner({
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex min-w-0 items-center gap-1.5">
                       <span className="truncate text-sm font-semibold">{v.borrowSymbol}</span>
-                      {v.risk && (
-                        <span title={v.risk} aria-label={v.risk} className="shrink-0 text-warn">
+                      {v.riskMeta?.inception && (
+                        <span
+                          title={`young stable — inception ${v.riskMeta.inception}`}
+                          aria-label="young stable"
+                          className="shrink-0 text-warn"
+                        >
                           <IconAlertTriangle size={14} />
                         </span>
                       )}
@@ -263,6 +268,14 @@ function Inner({
                     )}
                     <span>liquidity ${fmtNum((v.borrowable / 1e6) * 1, 0)}</span>
                     <span>max LTV {fmtPct(v.collateralFactor, 0)}</span>
+                    {v.rateStats && (
+                      <span
+                        title={`historical rate range (supply-side proxy)${v.rateStats.since ? ` — ${v.rateStats.since}` : ""}`}
+                        className={v.rateStats.max >= 10 ? "text-warn" : ""}
+                      >
+                        hist {fmtNum(v.rateStats.min, 1)}–{fmtNum(v.rateStats.max, 1)}% ø{fmtNum(v.rateStats.mean, 1)}%
+                      </span>
+                    )}
                     {v.existingPositionId ? (
                       <span>existing position</span>
                     ) : (
@@ -274,10 +287,14 @@ function Inner({
                   </div>
                   {!isCurrent && v.cost && (
                     <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2 text-[11px]">
-                      <span className="text-muted">
-                        switch cost ≈ ${fmtNum(v.cost.totalUsd, 2)}
+                      <span className={v.cost.totalUsd < 0 ? "font-semibold text-ok" : "text-muted"}>
+                        {v.cost.totalUsd < 0
+                          ? `switch gain ≈ $${fmtNum(Math.abs(v.cost.totalUsd), 2)}`
+                          : `switch cost ≈ $${fmtNum(v.cost.totalUsd, 2)}`}
                         {v.cost.conversionUsd != null &&
-                          ` (conversion ${v.cost.conversionUsd >= 0 ? `$${fmtNum(v.cost.conversionUsd, 2)}` : `−$${fmtNum(Math.abs(v.cost.conversionUsd), 2)}`}${v.cost.creationUsd ? ` + creation $${fmtNum(v.cost.creationUsd, 2)}` : ""})`}
+                          ` (conversion ${v.cost.conversionUsd >= 0 ? `$${fmtNum(v.cost.conversionUsd, 2)}` : `−$${fmtNum(Math.abs(v.cost.conversionUsd), 2)}`} + creation $${
+                            v.cost.creationUsd != null ? fmtNum(v.cost.creationUsd, 2) : "?"
+                          })`}
                       </span>
                       {(() => {
                         if (v.cost.totalUsd <= 0 && gain > 0)
@@ -295,7 +312,21 @@ function Inner({
                       })()}
                     </div>
                   )}
-                  {v.risk && !isCurrent && <div className="mt-0.5 text-[10px] leading-tight text-warn">{v.risk}</div>}
+                  {!isCurrent && v.riskMeta?.inception && (
+                    <div className="mt-0.5 text-[10px] leading-tight text-warn">
+                      young stable — inception {v.riskMeta.inception}, no crisis survived
+                      {v.rateStats?.since ? `; rate history ${v.rateStats.since}` : ""}
+                    </div>
+                  )}
+                  {!isCurrent && v.riskMeta?.delegate && (
+                    <div className="mt-0.5 text-[10px] leading-tight text-muted">
+                      permanent delegate: issuer can seize tokens (regulatory standard — USDG has it too);
+                      matters for holding, not for borrowing
+                    </div>
+                  )}
+                  {!isCurrent && v.riskMeta?.note && (
+                    <div className="mt-0.5 text-[10px] leading-tight text-muted">{v.riskMeta.note}</div>
+                  )}
                 </button>
               );
             })}
@@ -388,8 +419,8 @@ function Inner({
             {toVault.cost && (
               <>
                 <div className="flex justify-between">
-                  <span className="text-muted">one-time switch cost</span>
-                  <span className="font-semibold">
+                  <span className="text-muted">{toVault.cost.totalUsd < 0 ? "one-time switch gain" : "one-time switch cost"}</span>
+                  <span className={`font-semibold ${toVault.cost.totalUsd < 0 ? "text-ok" : ""}`}>
                     {toVault.cost.totalUsd < 0 ? "−" : ""}${fmtNum(Math.abs(toVault.cost.totalUsd), 2)}
                     {toVault.cost.creationSol > 0 && (
                       <span className="font-normal text-muted"> (incl. {toVault.cost.creationSol.toFixed(4)} SOL rent)</span>

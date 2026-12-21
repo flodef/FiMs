@@ -994,9 +994,33 @@ export function switchBreakevenDays(totalCostUsd: number, savePerYearUsd: number
 }
 
 /** Hardcoded risk notes for stables with structural caveats. */
-export const RISKY_STABLES: Record<string, string> = {
-  USDGO:
-    "Token-2022 avec permanent delegate : l'émetteur peut saisir les tokens ; liquidité et routes de swap limitées",
+/** Historical borrow-rate volatility per stable — DefiLlama supply-APY min/max/mean
+ *  over the pool lifetime, measured 2026-12-21. Supply rates are the borrow rate's
+ *  driver (same utilization curve); borrow spikes run higher. Static snapshot: the
+ *  shapes barely move month to month, update when the landscape shifts. */
+export const STABLE_RATE_STATS: Record<string, { min: number; max: number; mean: number; since?: string }> = {
+  USDT: { min: 1.4, max: 6.0, mean: 3.6 },
+  USDC: { min: 2.7, max: 15.0, mean: 4.5 },
+  USDG: { min: 1.9, max: 27.0, mean: 5.2 },
+  USDS: { min: 1.2, max: 8.0, mean: 4.4 },
+  JupUSD: { min: 3.8, max: 12.2, mean: 5.5 },
+  USDGO: { min: 0.2, max: 1.7, mean: 1.0, since: "since Nov 2026 only" },
+};
+
+/** Structured risk metadata per stable — inception date (the real risk differentiator:
+ *  no crisis survived) and permanent delegate (regulatory-standard seizure power —
+ *  USDG/USDGO both have it, so it's informational, not a differentiator). */
+export const STABLE_RISK_META: Record<string, { inception?: string; delegate?: boolean; note?: string }> = {
+  USDGO: {
+    inception: "2026-02",
+    delegate: true,
+    note: "thin liquidity/swap routes; low borrow rate is subsidized market-making, expect normalization",
+  },
+  USDG: { delegate: true },
+  JupUSD: {
+    inception: "2026-01",
+    note: "Ethena whitelabel (90% USDtb/BUIDL) — institutional mint/redeem only",
+  },
 };
 
 export interface SwitchPositionInput {

@@ -43,7 +43,8 @@ import {
   explainSimFailure,
   POSITION_CREATION_LAMPORTS,
   resolveTargetPositionId,
-  RISKY_STABLES,
+  STABLE_RATE_STATS,
+  STABLE_RISK_META,
   RESTORE_MAX_USD,
   RESTORE_TOKENS,
   slippageBpsFor,
@@ -577,7 +578,10 @@ export interface SwitchOption {
   borrowable: number;
   minimumBorrowing: number;
   existingPositionId: number;
-  risk?: string;
+  /** historical rate volatility — DefiLlama supply-apy snapshot (plan.ts) */
+  rateStats?: { min: number; max: number; mean: number; since?: string };
+  /** structured risk metadata — inception / delegate / notes */
+  riskMeta?: { inception?: string; delegate?: boolean; note?: string };
   /** one-time cost of switching the current debt onto this vault — null until measured */
   cost?: SwitchCost | null;
 }
@@ -679,7 +683,8 @@ export async function switchOptionsAction(key: RebalanceKey): Promise<SwitchOpti
         borrowable: v.borrowable,
         minimumBorrowing: v.minimumBorrowing,
         existingPositionId: existing ?? 0,
-        risk: RISKY_STABLES[stable.symbol],
+        rateStats: STABLE_RATE_STATS[stable.symbol],
+        riskMeta: STABLE_RISK_META[stable.symbol],
       };
     })
     .sort((a, b) => a.borrowRateBps - b.borrowRateBps);
