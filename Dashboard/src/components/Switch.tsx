@@ -385,6 +385,35 @@ function Inner({
                 {fmtPct(cur.ltv, 1)} → {fmtPct(planMode.newLtv, 1)}
               </span>
             </div>
+            {toVault.cost && (
+              <>
+                <div className="flex justify-between">
+                  <span className="text-muted">one-time switch cost</span>
+                  <span className="font-semibold">
+                    {toVault.cost.totalUsd < 0 ? "−" : ""}${fmtNum(Math.abs(toVault.cost.totalUsd), 2)}
+                    {toVault.cost.creationSol > 0 && (
+                      <span className="font-normal text-muted"> (incl. {toVault.cost.creationSol.toFixed(4)} SOL rent)</span>
+                    )}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted">rate saving</span>
+                  {(() => {
+                    const gain = (planMode.debtUsd * (cur.borrowRateBps - toVault.borrowRateBps)) / 10_000;
+                    const days = switchBreakevenDays(toVault.cost.totalUsd, gain);
+                    return (
+                      <span className={`font-semibold ${gain > 0 ? "text-ok" : "text-warn"}`}>
+                        {gain >= 0 ? `$${fmtNum(gain, 0)}/yr` : `−$${fmtNum(Math.abs(gain), 0)}/yr`}
+                        {gain > 0 &&
+                          (toVault.cost.totalUsd <= 0
+                            ? " — profitable immediately"
+                            : days != null && ` — pays back in ${days < 1 ? "<1" : fmtNum(days, 0)}d`)}
+                      </span>
+                    );
+                  })()}
+                </div>
+              </>
+            )}
             {planMode.mode === "seed" && (
               <div className="flex justify-between">
                 <span className="text-muted">seed needed / available</span>
