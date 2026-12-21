@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import fixture from "./__fixtures__/sheet-2026-11-06.json";
-import { computeDashboard } from "./compute.js";
+import { computeDashboard, hotBorrowRates } from "./compute.js";
 import { LTV_TARGETS } from "./config.js";
 import { convert, priceMapFromCells } from "./convert.js";
-import type { Inputs } from "./types.js";
+import type { Inputs, PositionRow } from "./types.js";
 
 const inputs = fixture as unknown as Inputs;
 // Price today serial date at 18:13 Europe/Paris (CET = UTC+1)
@@ -610,5 +610,35 @@ describe("generalized stable debt rows", () => {
     expect((r2.cells.B11 as number) - (r1.cells.B11 as number)).toBeCloseTo(100, 9);
     // and the FiMs USD reserve reflects the extra stable debt
     expect((r2.cells.B16 as number) - (r1.cells.B16 as number)).toBeCloseTo(-100, 9);
+  });
+});
+
+describe("hotBorrowRates", () => {
+  const row = (token: string, apy: number, amount = 100, source = "Jupiter Borrow"): PositionRow => ({
+    source,
+    token,
+    amount,
+    apy,
+  });
+
+  test("flags borrow rows at or above the ceiling", () => {
+    const hot = hotBorrowRates([row("USDGO JLP", -0.071), row("USDT JupSOL", -0.05)], 0.07);
+    expect(hot).toHaveLength(1);
+    expect(hot[0].token).toBe("USDGO JLP");
+    expect(hot[0].rate).toBeCloseTo(0.071, 6);
+  });
+
+  test("ignores supply rows, other sources, dust and sub-ceiling rates", () => {
+    const rows = [
+      row("JLP", 0.08), // positive apy = supply, not debt
+      row("USDGO JLP", -0.08, 100, "Kamino Borrow"), // not a jupiter borrow row
+      row("USDGO JLP", -0.09, 0.005), // dust
+      row("USDT JLP", -0.069), // just under the ceiling
+    ];
+    expect(hotBorrowRates(rows, 0.07)).toHaveLength(0);
+  });
+
+  test("boundary rate exactly at the ceiling fires", () => {
+    expect(hotBorrowRates([row("USDT JLP", -0.07)], 0.07)).toHaveLength(1);
   });
 });

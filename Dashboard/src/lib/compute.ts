@@ -13,7 +13,7 @@ import {
   MULTIPLY_INIT_L9,
 } from "./config.js";
 import { daysInMonthParis, daysSinceStart } from "./time.js";
-import type { ExtraPosition, Inputs, SourceName } from "./types.js";
+import type { ExtraPosition, Inputs, SourceName, PositionRow} from "./types.js";
 
 export type StatusLevel = "ok" | "warn" | "danger" | "error";
 export type AlertLevel = "ok" | "warn" | "danger";
@@ -159,6 +159,14 @@ const num = (v: unknown): number => {
   const n = Number(v);
   return Number.isFinite(n) ? n : 0;
 };
+
+/** Borrow rows whose debt cost crossed the alert ceiling — debt-rate spikes kill
+ *  the carry without ever touching LTV health, so the collateral logic can't see them. */
+export function hotBorrowRates(rows: PositionRow[], threshold: number): { token: string; rate: number; amount: number }[] {
+  return rows
+    .filter(r => r.source === "Jupiter Borrow" && r.apy < 0 && -r.apy >= threshold && r.amount > 0.01)
+    .map(r => ({ token: r.token, rate: -r.apy, amount: r.amount }));
+}
 
 export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
   const cells: Record<string, number> = {};

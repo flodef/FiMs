@@ -88,3 +88,8 @@ export const DEFI_TIMEOUT_MS = 20000;
 
 /** Danger-alert e-mail recipient (cron) */
 export const ALERT_EMAIL = "flodef@pm.me";
+
+/** Borrow-rate alert ceiling (APY fraction) — normal stable borrow sits at 4-5%;
+ *  7% means the carry is dead (promo ended or liquidity crunch) and switching
+ *  counterparty is worth it. Below the 15%+ disaster zone so there is time to act. */
+export const BORROW_RATE_ALERT_APY = 0.07;

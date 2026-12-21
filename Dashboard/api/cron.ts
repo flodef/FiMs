@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { alertLevelWithHysteresis, computeDashboard, type AlertLevel } from "../src/lib/compute.js";
+import { alertLevelWithHysteresis, computeDashboard, hotBorrowRates, type AlertLevel } from "../src/lib/compute.js";
+import { BORROW_RATE_ALERT_APY } from "../src/lib/config.js";
 import { fetchInputs } from "../src/lib/server.js";
 import { getAlertState, setAlertState } from "../src/lib/storage.js";
 import { sendJson, sendMail, sendPush, type PushResult, type VercelRequest, type VercelResponse } from "./_lib.js";
@@ -7,6 +8,7 @@ import { sendJson, sendMail, sendPush, type PushResult, type VercelRequest, type
 export const config = { maxDuration: 60 };
 
 const DANGER_RESEND_MS = 60 * 60 * 1000;
+const RATE_RESEND_MS = 24 * 60 * 60 * 1000;
 
 interface AlertEntry {
   level: AlertLevel;
@@ -84,6 +86,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
 
+  // borrow-rate watch — a debt-cost spike is invisible to the LTV logic but kills
+  // the carry; fires once per crossing, then re-reminds daily while the rate stays hot
+  const hotRates = hotBorrowRates(inputs.positions ?? [], BORROW_RATE_ALERT_APY);
+  const hotKeys = new Set(hotRates.map(h => `rate:${h.token}`));
+  for (const hot of hotRates) {
+    const key = `rate:${hot.token}`;
+    const p = prev[key] ?? { level: "ok" as AlertLevel, lastSentAt: 0 };
+    if (p.level !== "danger" || now - p.lastSentAt >= RATE_RESEND_MS) {
+      lines.push(
+        `Borrow rate ${pct(hot.rate)} on ${hot.token} — the carry is dead, consider switching counterparty`,
+      );
+      next[key] = { level: "danger", lastSentAt: now };
+    } else {
+      next[key] = { level: "danger", lastSentAt: p.lastSentAt };
+    }
+  }
+  // cooled-off rows re-arm the crossing edge — a later spike alerts again immediately
+  for (const key of Object.keys(prev)) {
+    if (!key.startsWith("rate:") || hotKeys.has(key) || key in next) continue;
+    next[key] = { level: "ok", lastSentAt: prev[key].lastSentAt };
+  }
+
   if (lines.length) {
     const danger = lines.some(l => l.startsWith("Loan is Under Water"));
     const title = danger ? "FiMs Loans — danger" : "FiMs Loans — warning";
@@ -91,7 +115,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     pushes.push({ title, body: lines.join("\n"), ...r });
   }
 
-  const wasAlerting = Object.values(prev).some(e => e.level !== "ok");
+  const wasAlerting = Object.entries(prev).some(([k, e]) => !k.startsWith("rate:") && e.level !== "ok");
   const allOk = result.collaterals.every(c => (effectiveLevels.get(`${c.id ?? "base"}:${c.token}`) ?? "ok") === "ok");
   if (wasAlerting && allOk) {
     const r = await sendPush("FiMs Loans — back to OK", "All LTV back within targets.");
