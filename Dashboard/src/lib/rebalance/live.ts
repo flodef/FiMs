@@ -22,6 +22,7 @@ import {
   buildPlan,
   buildRestorePlan,
   buildTopupPlan,
+  buildTopupPlanBorrow,
   buildTopupPlanLend,
   priorityMicroLamports,
   RESTORE_COMBOS,
@@ -177,12 +178,20 @@ export async function getPlan(): Promise<RebalancePlan> {
   return plan;
 }
 
+export type TopupSource = "kamino" | "lend" | "borrow-jlp" | "borrow-jupsol";
+
 export async function getTopupPlan(
   usdt: number,
-  source: "kamino" | "lend" = "kamino",
+  source: TopupSource = "kamino",
   slippageBps?: number,
   card: SpendCard = "jupiter",
 ): Promise<RebalancePlan> {
+  if (source === "borrow-jlp" || source === "borrow-jupsol") {
+    const key = source === "borrow-jlp" ? "JLP" : "JupSOL";
+    const [vaults, kamino] = await Promise.all([fetchLendVaultPositions(), fetchKaminoUsdg()]);
+    const vault = vaults.find(v => v.key === key);
+    return buildTopupPlanBorrow({ usdt, vault, kaminoUsdg: kamino.amount, card });
+  }
   if (source === "lend") {
     const [vaults, kamino] = await Promise.all([fetchLendVaultPositions(), fetchKaminoUsdg()]);
     const jlp = vaults.find(v => v.key === "JLP");
@@ -1016,6 +1025,33 @@ export async function buildLendCollateralTx(op: {
   if (!ixs.length) throw new Error("lend collateral: no instructions");
   const tx = await finalizeTx(connection, ixs, alts);
   if (tx.size > MAX_TX_BYTES) throw new Error(`lend collateral tx too large (${tx.size} B)`);
+  return tx;
+}
+
+/**
+ * Borrow `usdtRaw` raw USDT units against a lend position — operate with a
+ * positive debt delta and zero collateral movement. The borrowed USDT lands in
+ * the wallet's USDT ATA, created idempotently first (the SDK's ATA setup only
+ * covers collateral moves).
+ */
+export async function buildLendBorrowTx(op: {
+  vaultId: number;
+  positionId: number;
+  usdtRaw: number;
+}): Promise<LendTxResult> {
+  const connection = rpc();
+  const { ixs, alts } = await lendTxForOps(connection, [
+    { vaultId: op.vaultId, positionId: op.positionId, deltaUsdt: 0, deltaRawUsdt: op.usdtRaw },
+  ]);
+  if (!ixs.length) throw new Error("lend borrow: no instructions");
+  const ataIx = createAssociatedTokenAccountIdempotentInstruction(
+    WALLET_PUB,
+    getAssociatedTokenAddressSync(new PublicKey(USDT_MINT), WALLET_PUB),
+    WALLET_PUB,
+    new PublicKey(USDT_MINT),
+  );
+  const tx = await finalizeTx(connection, [ataIx, ...ixs], alts);
+  if (tx.size > MAX_TX_BYTES) throw new Error(`lend borrow tx too large (${tx.size} B)`);
   return tx;
 }
 

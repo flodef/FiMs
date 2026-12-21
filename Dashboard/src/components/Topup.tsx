@@ -32,6 +32,7 @@ const stageDetail = (s: PlanStage) => {
     return `send ≈ ${s.usdt.toFixed(2)} USDT to ${card.label} ${short(card.address)}`;
   }
   if (s.type === "lend-collateral") return `−${Math.abs(s.amount).toFixed(2)} JLP collateral`;
+  if (s.type === "lend-borrow") return `borrow ≈ ${s.usdt.toFixed(2)} USDT on the ${s.key} position`;
   if (s.type === "swap-any") {
     const inAmt = (s.estIn ?? s.amount).toFixed(2);
     return s.estOut != null ? `≈ ${inAmt} JLP → ≈ ${s.estOut.toFixed(2)} USDT` : `≈ ${inAmt} JLP → USDT`;
@@ -39,11 +40,14 @@ const stageDetail = (s: PlanStage) => {
   return "";
 };
 
-type TopupSource = "kamino" | "lend";
+type TopupSource = "kamino" | "lend" | "borrow-jlp" | "borrow-jupsol";
 const TOPUP_SOURCE_LABEL: Record<TopupSource, string> = {
   kamino: "from Kamino USD",
   lend: "from Lend JLP",
+  "borrow-jlp": "borrow on JLP",
+  "borrow-jupsol": "borrow on JupSOL",
 };
+const TOPUP_SOURCES: TopupSource[] = ["kamino", "lend", "borrow-jlp", "borrow-jupsol"];
 const SPEND_CARD_IDS = Object.keys(SPEND_CARDS) as SpendCard[];
 
 function Inner({
@@ -158,8 +162,12 @@ function Inner({
             </button>
           )}
         </div>
-        <div className="mt-2 flex rounded-lg border border-line p-0.5 w-fit" role="group" aria-label="Source">
-          {(["kamino", "lend"] as const).map(s => (
+        <div
+          className="mt-2 flex flex-wrap gap-y-0.5 rounded-lg border border-line p-0.5 w-fit"
+          role="group"
+          aria-label="Source"
+        >
+          {TOPUP_SOURCES.map(s => (
             <button
               key={s}
               onClick={() => setSource(s)}

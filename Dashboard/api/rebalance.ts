@@ -24,6 +24,7 @@ const isStage = (s: unknown): s is PlanStage => {
     t === "spend-transfer" ||
     t === "swap-any" ||
     t === "lend-collateral" ||
+    t === "lend-borrow" ||
     t === "earn-deposit" ||
     t === "earn-withdraw" ||
     t === "swap-mint" ||
@@ -48,7 +49,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (action === "topup-plan") {
       const usdt = Number(body.usdt);
       if (!Number.isFinite(usdt)) return sendJson(res, 400, { error: "bad usdt" });
-      const source = body.source === "lend" ? "lend" : "kamino";
+      const source = (["lend", "borrow-jlp", "borrow-jupsol"] as const).includes(body.source as never)
+        ? (body.source as "lend" | "borrow-jlp" | "borrow-jupsol")
+        : "kamino";
       const slippageBps = Number.isFinite(Number(body.slippageBps)) ? Number(body.slippageBps) : undefined;
       const card = body.card === "nexo" ? "nexo" : "jupiter";
       return sendJson(res, 200, await topupPlanAction(usdt, source, slippageBps, card));

@@ -127,6 +127,15 @@ export type PlanStage =
       purpose?: StagePurpose;
     }
   | {
+      type: "lend-borrow";
+      key: RebalanceKey;
+      vaultId: number;
+      positionId: number;
+      /** USDT units to borrow against the position (debt increase) */
+      usdt: number;
+      purpose?: StagePurpose;
+    }
+  | {
       type: "earn-deposit";
       token: "EURC";
       /** EURC units to deposit into Jupiter Earn */
@@ -510,6 +519,67 @@ export function buildTopupPlanLend(opts: {
 }
 
 /**
+ * Pure top-up plan borrowing USDT directly against a lend position (JLP or
+ * JupSOL): operate(borrow) → send to the card deposit address. No collateral
+ * withdrawal, no swap — the position keeps its collateral and the debt grows.
+ * Borrowing RAISES the LTV, so the same post-op ceiling guard applies.
+ */
+export function buildTopupPlanBorrow(opts: {
+  usdt: number;
+  vault?: RestoreVaultInput;
+  kaminoUsdg: number;
+  card?: SpendCard;
+}): RebalancePlan {
+  const { usdt, vault, kaminoUsdg } = opts;
+  const plan: RebalancePlan = { positions: [], stages: [], kaminoUsdg, error: null };
+  const key = opts.vault?.key ?? "JLP";
+  if (!Number.isFinite(usdt) || usdt < 1 || usdt > TOPUP_MAX_USDT) {
+    plan.error = `Amount must be between 1 and ${TOPUP_MAX_USDT.toLocaleString("en-US")} USDT`;
+    return plan;
+  }
+  if (!vault) {
+    plan.error = `No ${key} lend position found`;
+    return plan;
+  }
+  if (vault.debtSymbol !== "USDT") {
+    plan.error = `The ${key} position borrows ${vault.debtSymbol}, not USDT — direct borrow top-up is only available on USDT vaults`;
+    return plan;
+  }
+  const debtAfter = vault.debt + usdt;
+  const ltvAfter =
+    vault.collateralUsd > 0 && vault.debtPriceUsd > 0
+      ? (debtAfter * vault.debtPriceUsd) / vault.collateralUsd
+      : Infinity;
+  if (ltvAfter >= ltvCeiling(vault)) {
+    plan.error = `Borrowing ${usdt.toFixed(2)} USDT would push ${key} LTV to ${(ltvAfter * 100).toFixed(1)}% — too close to liquidation`;
+    return plan;
+  }
+  plan.positions.push({
+    key: vault.key,
+    vaultId: vault.vaultId,
+    positionId: vault.positionId,
+    ltvBefore: ltvOf(vault, vault.collateralUsd),
+    ltvAfter,
+    repayUsdt: 0,
+    borrowUsdt: usdt,
+    debt: vault.debt,
+    target: vault.target,
+  });
+  plan.stages = [
+    {
+      type: "lend-borrow",
+      key: vault.key,
+      vaultId: vault.vaultId,
+      positionId: vault.positionId,
+      usdt,
+      purpose: "topup",
+    },
+    { type: "spend-transfer", usdt, card: opts.card ?? "jupiter", purpose: "topup" },
+  ];
+  return plan;
+}
+
+/**
  * Fixed priority fee = 1 lamport per tx (total 0.000005001 SOL with the base fee) —
  * the user's known-good setting. Priority fee = ceil(microLamports × cuLimit / 1e6)
  * → µL/CU = floor(1e6 / cuLimit), min 1, so the charged priority is 1 lamport.
@@ -539,6 +609,8 @@ export interface RestoreVaultInput {
   collateralFactor?: number;
   /** LTV target, fraction */
   target: number;
+  /** stable the vault borrows — borrow-direct top-up requires USDT */
+  debtSymbol?: string;
 }
 
 export type RestoreDirection = "buy" | "sell";

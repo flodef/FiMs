@@ -5,6 +5,7 @@ import {
   resolveTargetPositionId,
   buildRestorePlan,
   buildTopupPlan,
+  buildTopupPlanBorrow,
   buildTopupPlanLend,
   distributeRepayRaw,
   explainSimFailure,
@@ -328,6 +329,48 @@ describe("top-up plan from Lend JLP", () => {
     // withdraw exceeding collateral held → error
     const tooBig = buildTopupPlanLend({ usdt: 50, jlpAmount: 50000, jlp: jlpVault(), kaminoUsdg: 0 });
     expect(tooBig.error).not.toBeNull();
+  });
+
+  test("borrow top-up → lend-borrow + spend-transfer, no swap, LTV rises", () => {
+    const plan = buildTopupPlanBorrow({
+      usdt: 5000,
+      vault: jlpVault({ debtSymbol: "USDT" }),
+      kaminoUsdg: 0,
+      card: "jupiter",
+    });
+    expect(plan.error).toBeNull();
+    expect(plan.stages.map(s => s.type)).toEqual(["lend-borrow", "spend-transfer"]);
+    expect(plan.stages.every(s => s.purpose === "topup")).toBe(true);
+    const [bw, tr] = plan.stages;
+    expect(bw).toMatchObject({ type: "lend-borrow", key: "JLP", vaultId: 50, positionId: 161, usdt: 5000 });
+    expect(tr).toMatchObject({ type: "spend-transfer", usdt: 5000 });
+    // borrowing raises LTV: debt 100k → 105k against unchanged 150k collateral
+    expect(plan.positions).toHaveLength(1);
+    expect(plan.positions[0].ltvBefore).toBeCloseTo(100000 / 150000, 6);
+    expect(plan.positions[0].ltvAfter).toBeCloseTo(105000 / 150000, 6);
+    expect(plan.positions[0].borrowUsdt).toBe(5000);
+  });
+
+  test("borrow top-up guard: non-USDT vault, missing position, LTV ceiling", () => {
+    const wrong = buildTopupPlanBorrow({ usdt: 100, vault: jlpVault({ debtSymbol: "USDS" }), kaminoUsdg: 0 });
+    expect(wrong.error).toContain("USDS");
+    expect(wrong.stages).toHaveLength(0);
+    const missing = buildTopupPlanBorrow({ usdt: 100, vault: undefined, kaminoUsdg: 0 });
+    expect(missing.error).toContain("No JLP lend position");
+    // debt 100k + 9k borrow vs 120k collateral → LTV 0.908, over the 0.846 ceiling
+    const risky = buildTopupPlanBorrow({
+      usdt: 9000,
+      vault: jlpVault({ debtSymbol: "USDT", collateralUsd: 120000 }),
+      kaminoUsdg: 0,
+    });
+    expect(risky.error).toContain("LTV");
+    expect(risky.stages).toHaveLength(0);
+    const capped = buildTopupPlanBorrow({
+      usdt: TOPUP_MAX_USDT + 1,
+      vault: jlpVault({ debtSymbol: "USDT" }),
+      kaminoUsdg: 0,
+    });
+    expect(capped.error).not.toBeNull();
     // missing vault → error
     expect(buildTopupPlanLend({ usdt: 50, jlpAmount: 15, kaminoUsdg: 0 }).error).toContain("JLP");
   });

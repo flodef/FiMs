@@ -6,6 +6,7 @@ export const STAGE_LABEL: Record<PlanStage["type"], string> = {
   swap: "Swap",
   "swap-any": "Swap",
   "lend-collateral": "Lend collateral",
+  "lend-borrow": "Lend borrow",
   "earn-deposit": "Jupiter Earn",
   "earn-withdraw": "Jupiter Earn",
   "kamino-deposit": "Kamino deposit",

@@ -4,6 +4,7 @@ import {
   buildEarnDepositTx,
   buildEarnWithdrawTx,
   buildKaminoTx,
+  buildLendBorrowTx,
   buildLendCollateralTx,
   buildLendTxFitted,
   buildSpendTransferTx,
@@ -20,6 +21,7 @@ import {
   getPlan,
   getRestorePlan,
   getTopupPlan,
+  type TopupSource,
   rpc,
   sendTxAndConfirm,
   simulateTx,
@@ -71,7 +73,7 @@ export async function planAction(): Promise<RebalancePlan> {
 
 export async function topupPlanAction(
   usdt: number,
-  source: "kamino" | "lend" = "kamino",
+  source: TopupSource = "kamino",
   slippageBps?: number,
   card?: SpendCard,
 ): Promise<RebalancePlan> {
@@ -127,6 +129,7 @@ export async function buildAction(stage: PlanStage): Promise<BuiltTx | BuiltTx[]
     stage.purpose === "restore" ||
     stage.type === "spend-transfer" ||
     stage.type === "lend-collateral" ||
+    stage.type === "lend-borrow" ||
     stage.type === "earn-deposit" ||
     stage.type === "swap-any"
   ) {
@@ -341,6 +344,43 @@ async function buildTopupStage(stage: PlanStage): Promise<BuiltTx> {
       quote: { inAmount: built.quote.inAmount / 1e6, outAmount: built.quote.outAmount / 1e6 },
       simulation,
     };
+  }
+
+  if (stage.type === "lend-borrow") {
+    const usdt = Math.min(stage.usdt, TOPUP_MAX_USDT);
+    if (usdt < 1) throw new HttpError(422, "top-up amount must be ≥ 1 USDT");
+    const vaults = await fetchLendVaultPositions();
+    const v = vaults.find(x => x.key === stage.key);
+    if (!v || v.vaultId !== stage.vaultId || v.positionId !== stage.positionId) {
+      throw new HttpError(422, `${stage.key} lend position not found`);
+    }
+    if (v.debtSymbol !== "USDT") {
+      throw new HttpError(422, `the ${stage.key} position borrows ${v.debtSymbol}, not USDT`);
+    }
+    // re-check the post-borrow LTV against fresh position data — borrowing
+    // raises LTV, so the operate ceiling guard mirrors the withdraw side
+    const debtAfter = v.debt + usdt;
+    const ltvAfter =
+      v.collateralUsd > 0 && v.debtPriceUsd > 0 ? (debtAfter * v.debtPriceUsd) / v.collateralUsd : Infinity;
+    const cap =
+      v.collateralFactor != null && v.collateralFactor > 0
+        ? v.collateralFactor * 0.995
+        : v.liqThreshold > 0
+          ? DANGER_RATIO * v.liqThreshold
+          : Infinity;
+    if (!(ltvAfter < cap)) {
+      throw new HttpError(
+        422,
+        `Borrowing ${usdt.toFixed(2)} USDT would push ${stage.key} LTV to ${(ltvAfter * 100).toFixed(1)}% — too close to liquidation`,
+      );
+    }
+    const built = await buildLendBorrowTx({
+      vaultId: v.vaultId,
+      positionId: v.positionId,
+      usdtRaw: Math.round(usdt * 1e6),
+    });
+    const simulation = await simulateOrFail(built.txB64);
+    return { tx: built.txB64, size: built.size, quote: { usdt }, simulation };
   }
 
   if (stage.type === "spend-transfer") {
