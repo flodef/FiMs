@@ -16,17 +16,20 @@ export function CardTitle({ children, right }: { children: ReactNode; right?: Re
   );
 }
 
-const STATUS_STYLE: Record<StatusLevel, string> = {
+const STATUS_STYLE: Record<StatusLevel | "stale", string> = {
   ok: "bg-ok/15 text-ok",
   warn: "bg-warn/15 text-warn",
   danger: "bg-danger/15 text-danger",
   error: "bg-danger/15 text-danger",
+  stale: "bg-line/60 text-muted",
 };
 
-export function StatusBadge({ status }: { status: StatusLevel }) {
+/** `stale` is a display-only pseudo-status: data quality unknown — never trust a
+ *  green/warn badge computed from cached or partially stale inputs. */
+export function StatusBadge({ status, label }: { status: StatusLevel | "stale"; label?: string }) {
   return (
     <span className={`rounded-full px-2.5 py-1 text-[11px] font-bold uppercase tracking-wide ${STATUS_STYLE[status]}`}>
-      {status}
+      {label ?? status}
     </span>
   );
 }

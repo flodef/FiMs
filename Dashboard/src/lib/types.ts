@@ -1,4 +1,4 @@
-export type SourceName = "jupiter" | "kamino" | "sanctum" | "defi";
+export type SourceName = "jupiter" | "kamino" | "sanctum" | "defi" | "prices";
 
 export interface PositionRow {
   source: "Jupiter Earn" | "Jupiter Borrow" | "Kamino Borrow" | string;
@@ -88,6 +88,8 @@ export interface Inputs {
   sanctum: SanctumData;
   defi: DefiData;
   sources: Record<SourceName, SourceStatus>;
+  /** per-collateral LTV target overrides merged from kv `ltv_targets` (absent = static defaults) */
+  ltvTargets?: Record<string, number>;
   extraPositions?: ExtraPosition[];
   /** loose token balances in the main wallet (absent when the fetch failed) */
   walletTokens?: { jupsol: number; jlp: number; eurc: number; usdg: number };

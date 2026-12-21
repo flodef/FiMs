@@ -247,7 +247,7 @@ export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
   };
 
   // ---- Strategy rows A6:C16 (amount B, apy C) ----
-  const targetOf = (token: string) => LTV_TARGETS[token] ?? null;
+  const targetOf = (token: string) => inputs.ltvTargets?.[token] ?? LTV_TARGETS[token] ?? null;
   const fromPos = (token: string) => ({ amount: posField(token, "amount"), apy: posField(token, "apy") });
 
   const strat: {
@@ -648,9 +648,10 @@ export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
     });
   }
 
-  const srcNames: SourceName[] = ["jupiter", "kamino", "sanctum", "defi"];
-  const failedSources = srcNames.filter(s => !inputs.sources?.[s]?.ok);
-  const staleSources = srcNames.filter(s => inputs.sources?.[s]?.stale);
+  const srcNames: SourceName[] = ["jupiter", "kamino", "sanctum", "defi", "prices"];
+  // absent source entries (older cached inputs pre-dating a source) are neutral, not failures
+  const failedSources = srcNames.filter(s => inputs.sources?.[s] != null && !inputs.sources[s].ok);
+  const staleSources = srcNames.filter(s => inputs.sources?.[s]?.stale === true);
   const anyDanger = collaterals.some(c => c.level === "danger");
   const anyWarn = collaterals.some(c => c.level === "warn");
   const status: StatusLevel = failedSources.length ? "error" : anyDanger ? "danger" : anyWarn ? "warn" : "ok";

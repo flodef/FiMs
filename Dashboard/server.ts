@@ -11,6 +11,7 @@ import cron from "./api/cron.js";
 import configApi from "./api/config.js";
 import dashboard from "./api/dashboard.js";
 import login from "./api/login.js";
+import ltvTargets from "./api/ltv-targets.js";
 import logout from "./api/logout.js";
 import offchain from "./api/offchain.js";
 import positions from "./api/positions.js";
@@ -28,6 +29,7 @@ const routes: Record<string, Handler> = {
   "/api/dashboard": dashboard,
   "/api/cron": cron,
   "/api/offchain": offchain,
+  "/api/ltv-targets": ltvTargets,
   "/api/positions": positions,
   "/api/rebalance": rebalance,
   "/api/liquidations": liquidations,

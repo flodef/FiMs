@@ -7,6 +7,7 @@ import {
   IconInfoCircle,
   IconLogout,
   IconMoon,
+  IconPercentage,
   IconRefresh,
   IconSend,
   IconSun,
@@ -14,6 +15,8 @@ import {
 } from "@tabler/icons-react";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { DEFAULT_OFFCHAIN, type OffchainHoldings } from "../lib/offchain";
+import { LTV_TARGETS } from "../lib/config";
+import { LTV_ABSOLUTE_MAX, LTV_RECOMMENDED_MAX } from "../lib/ltv-targets";
 import { currentSubscription, pushSupported, sendTestPush, subscribePush, unsubscribePush } from "../lib/push";
 import { setSlippageBps, slippageBps, SLIPPAGE_CHOICES } from "../lib/slippage";
 import { setTheme, themePref, type ThemePref } from "../lib/theme";
@@ -64,6 +67,7 @@ export function Settings({
   onLogout,
   offchain,
   readOnly,
+  ltvTargets,
 }: {
   onClose: () => void;
   onRefresh: () => void;
@@ -72,6 +76,8 @@ export function Settings({
   offchain?: OffchainHoldings;
   /** fixture/demo mode — show defaults, no editing */
   readOnly?: boolean;
+  /** effective per-collateral LTV targets (fractions, from /api/dashboard inputs) */
+  ltvTargets?: Record<string, number>;
 }) {
   const [subscribed, setSubscribed] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
@@ -82,6 +88,11 @@ export function Settings({
   const [ocZec, setOcZec] = useState(String(offchain?.ZEC ?? DEFAULT_OFFCHAIN.ZEC));
   const [ocMsg, setOcMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [ocBusy, setOcBusy] = useState(false);
+  const pctOf = (k: string) => String(Math.round((ltvTargets?.[k] ?? LTV_TARGETS[k] ?? 0) * 10000) / 100);
+  const [ltvJlp, setLtvJlp] = useState(() => pctOf("JLP"));
+  const [ltvJupsol, setLtvJupsol] = useState(() => pctOf("JupSOL"));
+  const [ltvMsg, setLtvMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [ltvBusy, setLtvBusy] = useState(false);
   const supported = pushSupported();
 
   useEffect(() => {
@@ -95,6 +106,50 @@ export function Settings({
     setOcXbtc(String(offchain?.xBTC ?? DEFAULT_OFFCHAIN.xBTC));
     setOcZec(String(offchain?.ZEC ?? DEFAULT_OFFCHAIN.ZEC));
   }
+  const [ltvSeen, setLtvSeen] = useState(ltvTargets);
+  if (ltvSeen !== ltvTargets) {
+    setLtvSeen(ltvTargets);
+    setLtvJlp(pctOf("JLP"));
+    setLtvJupsol(pctOf("JupSOL"));
+  }
+
+  const ltvFraction = (s: string) => {
+    const v = Number(s);
+    return Number.isFinite(v) ? v / 100 : NaN;
+  };
+  const ltvExceeds: string[] = [];
+  if (ltvFraction(ltvJlp) > (LTV_RECOMMENDED_MAX.JLP ?? 0)) ltvExceeds.push("JLP");
+  if (ltvFraction(ltvJupsol) > (LTV_RECOMMENDED_MAX.JupSOL ?? 0)) ltvExceeds.push("JupSOL");
+
+  const saveLtv = async () => {
+    const JLP = ltvFraction(ltvJlp);
+    const JupSOL = ltvFraction(ltvJupsol);
+    const bad = (v: number) => !Number.isFinite(v) || v <= 0 || v > LTV_ABSOLUTE_MAX;
+    if (bad(JLP) || bad(JupSOL)) {
+      setLtvMsg({ ok: false, text: `Enter percentages in (0, ${LTV_ABSOLUTE_MAX * 100}]` });
+      return;
+    }
+    setLtvBusy(true);
+    setLtvMsg(null);
+    try {
+      const res = await fetch("/api/ltv-targets", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ JLP, JupSOL }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setLtvMsg({ ok: false, text: data.error ?? `HTTP ${res.status}` });
+        return;
+      }
+      setLtvMsg({ ok: true, text: "Saved — alerts and rebalance plans updated" });
+      onRefresh();
+    } catch {
+      setLtvMsg({ ok: false, text: "Network error — try again." });
+    } finally {
+      setLtvBusy(false);
+    }
+  };
 
   const saveOffchain = async () => {
     const xBTC = Number(ocXbtc);
@@ -216,6 +271,54 @@ export function Settings({
               ))}
             </select>
           </div>
+        </div>
+
+        <div className="py-3">
+          <div className="flex items-center gap-3 text-sm">
+            <IconPercentage size={18} className="text-muted" />
+            <span className="flex items-center gap-1">
+              LTV targets
+              <InfoTip text="Loan-to-value the rebalance plans aim for and the warn alert triggers above. Liquidation: JLP 90%, JupSOL 80%." />
+            </span>
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 pl-8">
+            {(
+              [
+                ["JLP", ltvJlp, setLtvJlp, LTV_RECOMMENDED_MAX.JLP],
+                ["JupSOL", ltvJupsol, setLtvJupsol, LTV_RECOMMENDED_MAX.JupSOL],
+              ] as const
+            ).map(([label, val, set, rec]) => (
+              <label key={label} className="flex items-center gap-1.5 text-xs text-muted">
+                {label}
+                <input
+                  value={val}
+                  onChange={e => set(e.target.value)}
+                  disabled={readOnly || ltvBusy}
+                  inputMode="decimal"
+                  aria-label={`${label} LTV target (percent)`}
+                  className={`w-16 rounded-lg border bg-card2 px-2 py-1.5 text-right text-xs font-medium text-ink outline-none focus:border-accent ${
+                    Number(val) / 100 > rec ? "border-warn" : "border-line"
+                  }`}
+                />
+                <span>%</span>
+                <span className="text-[10px] text-muted/80">rec. ≤{Math.round(rec * 100)}%</span>
+              </label>
+            ))}
+            <button
+              onClick={() => void saveLtv()}
+              disabled={readOnly || ltvBusy}
+              className="rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+            >
+              {ltvBusy ? "…" : "Save"}
+            </button>
+          </div>
+          {ltvExceeds.length > 0 && (
+            <p className="mt-1.5 pl-8 text-[11px] leading-snug text-warn">
+              ⚠ {ltvExceeds.join(" + ")} beyond the recommended ceiling — a worst-case 24h crash can liquidate
+              before you react. Your risk, explicitly.
+            </p>
+          )}
+          {ltvMsg && <p className={`mt-1 pl-8 text-[11px] ${ltvMsg.ok ? "text-ok" : "text-danger"}`}>{ltvMsg.text}</p>}
         </div>
 
         <div className="py-3">

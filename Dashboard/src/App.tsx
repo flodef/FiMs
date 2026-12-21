@@ -14,7 +14,8 @@ import {
 } from "@tabler/icons-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import pkg from "../package.json";
-import { computeDashboard, type DashboardResult, type ExtraComputation } from "./lib/compute";
+import { computeDashboard, type DashboardResult, type ExtraComputation, type StatusLevel } from "./lib/compute";
+import { ADJUSTMENT_EVENT, applyAdjustments } from "./lib/adjustments";
 import { fmtSOL, timeAgo } from "./lib/format";
 import { RESTORE_TITLE, type RestoreTarget } from "./lib/rebalance/plan";
 import { checkForUpdate } from "./lib/pwa";
@@ -44,6 +45,7 @@ const SOURCE_LABELS: Record<SourceName, string> = {
   kamino: "Kamino",
   sanctum: "Sanctum",
   defi: "DeFi sheet",
+  prices: "Live prices",
 };
 
 const TABS: { id: Tab; label: string; icon: typeof IconLayoutDashboard }[] = [
@@ -180,7 +182,32 @@ export default function App() {
     return () => clearTimeout(t);
   }, []);
 
-  const result = useMemo(() => (inputs ? computeDashboard(inputs, now) : null), [inputs, now]);
+  // optimistic adjustments (confirmed on-chain ops still invisible to lagging
+  // upstream APIs) — re-applied when fresh inputs land or a new one is recorded
+  const [adjVersion, setAdjVersion] = useState(0);
+  useEffect(() => {
+    const bump = () => setAdjVersion(v => v + 1);
+    window.addEventListener(ADJUSTMENT_EVENT, bump);
+    return () => window.removeEventListener(ADJUSTMENT_EVENT, bump);
+  }, []);
+  const effectiveInputs = useMemo(
+    () => (inputs ? applyAdjustments(inputs, now.getTime()) : null),
+    // adjVersion is the re-application trigger, not a data input
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [inputs, now, adjVersion],
+  );
+
+  const result = useMemo(() => (effectiveInputs ? computeDashboard(effectiveInputs, now) : null), [effectiveInputs, now]);
+  // never show ok/warn from data that isn't live: offline, stale sources, or a
+  // response cached longer than the day-cron cadence (asleep tab, dead server)
+  const badge = useMemo((): { status: StatusLevel | "stale"; label?: string } => {
+    if (!result) return { status: "ok" };
+    const aged = inputs != null && now.getTime() - inputs.fetchedAt > 15 * 60_000;
+    if (offline) return { status: "stale", label: "offline" };
+    if (loading) return { status: "stale", label: "updating" };
+    if (result.stale || aged) return { status: "stale", label: "stale" };
+    return { status: result.status };
+  }, [result, inputs, offline, loading, now]);
 
   const logout = async () => {
     await fetch("/api/logout", { method: "POST" }).catch(() => {});
@@ -192,7 +219,7 @@ export default function App() {
     return <div className="flex min-h-dvh items-center justify-center text-sm text-muted">Loading…</div>;
   }
 
-  if (!inputs) {
+  if (!inputs || !effectiveInputs) {
     if (auth === "anon") return <Login onSuccess={() => void refresh()} />;
     return (
       <div className="flex min-h-dvh flex-col items-center justify-center gap-4 bg-bg p-6">
@@ -227,7 +254,7 @@ export default function App() {
 
   const positionsProps = {
     r: result,
-    positions: inputs.positions,
+    positions: effectiveInputs.positions,
     canEdit: canEditPositions,
     manageHint,
     onChanged: () => void refresh(),
@@ -252,7 +279,7 @@ export default function App() {
           <div className="flex items-center gap-2">
             <span className="text-base font-bold">FiMs</span>
             <button onClick={() => setTab("positions")} aria-label="Show positions" className="rounded-md">
-              <StatusBadge status={result.status} />
+              <StatusBadge status={badge.status} label={badge.label} />
             </button>
             <InfoPopover r={result} sources={inputs.sources} nowMs={now.getTime()} />
           </div>
@@ -384,6 +411,7 @@ export default function App() {
             <Settings
               onClose={() => setSettingsOpen(false)}
               offchain={inputs?.offchain}
+              ltvTargets={inputs?.ltvTargets}
               readOnly={fixtureMode()}
               onRefresh={async () => {
                 checkForUpdate();

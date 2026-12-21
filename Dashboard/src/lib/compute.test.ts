@@ -468,6 +468,7 @@ const walletInputs = (
     jupiter: { ok: true, stale: false, at: 0 },
     kamino: { ok: true, stale: false, at: 0 },
     sanctum: { ok: true, stale: false, at: 0 },
+    prices: { ok: true, stale: false, at: 0 },
     defi: { ok: true, stale: false, at: 0 },
   },
 });

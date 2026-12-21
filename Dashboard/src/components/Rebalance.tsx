@@ -6,6 +6,7 @@ import { PlanInfo, RunActions, StageList } from "./plan-ui";
 import { api } from "./wallet/shared";
 import { WalletShell } from "./wallet/WalletShell";
 import { useStageRunner } from "./wallet/useStageRunner";
+import { useKaminoAdjustments } from "../hooks/useKaminoAdjustments";
 
 const LS_KEY = "fims-rebalance";
 
@@ -35,6 +36,7 @@ function Inner({
 }) {
   const r = useStageRunner({ lsKey: LS_KEY, fetchPlan: () => api({ action: "plan" }), onDone });
   const { plan, states, unfinished } = r;
+  useKaminoAdjustments(plan, states);
 
   const walletReady = r.connected && !r.wrongWallet && r.canSign;
   const walletMissing = !r.connected || !!r.wrongWallet;

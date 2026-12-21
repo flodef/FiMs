@@ -17,7 +17,9 @@ import {
   type AddressLookupTableAccount,
 } from "@solana/web3.js";
 import bs58 from "bs58";
-import { KAMINO_MARKET, LTV_TARGETS, SPEND_CARDS, usdStable, type SpendCard, WALLET } from "../config.js";
+import { KAMINO_MARKET, SPEND_CARDS, usdStable, type SpendCard, WALLET } from "../config.js";
+import { LTV_TARGETS_KV_KEY, mergeLtvTargets } from "../ltv-targets.js";
+import { kvRead } from "../storage.js";
 import {
   buildPlan,
   buildRestorePlan,
@@ -67,6 +69,13 @@ const jupKey = () => {
 
 // ---------- Jupiter Lend positions ----------
 
+/** User LTV targets: kv overrides merged over the static defaults. Memory-cached —
+ *  zero Neon cost per call, fresh within a minute of a settings save. */
+async function effectiveLtvTargets(): Promise<Record<string, number>> {
+  const stored = await kvRead(LTV_TARGETS_KV_KEY).catch(() => null);
+  return mergeLtvTargets(stored);
+}
+
 export interface LendPosition extends PlanPositionInput {
   borrowRaw: number;
   debtMint: string;
@@ -75,6 +84,7 @@ export interface LendPosition extends PlanPositionInput {
 }
 
 export async function fetchLendPositions(): Promise<LendPosition[]> {
+  const targets = await effectiveLtvTargets();
   const res = await fetch(`${JUP_LEND_API}/borrow/positions?users=${WALLET}`, {
     headers: { "x-api-key": jupKey() },
     signal: AbortSignal.timeout(FETCH_MS),
@@ -106,7 +116,7 @@ export async function fetchLendPositions(): Promise<LendPosition[]> {
       collateralUsd,
       debt,
       debtPriceUsd: Number(borrow.price ?? 1),
-      target: LTV_TARGETS[sym] ?? 0,
+      target: targets[sym] ?? 0,
       borrowRaw,
       debtMint: String(borrow.address ?? stable.mint),
       debtSymbol: stable.symbol,
@@ -862,6 +872,7 @@ export interface LendVaultPosition extends RestoreVaultInput {
 /** Like fetchLendPositions but keeps positions with any collateral (debt may be 0)
  *  and exposes supply price/decimals + liquidation threshold for restore guards. */
 export async function fetchLendVaultPositions(): Promise<LendVaultPosition[]> {
+  const targets = await effectiveLtvTargets();
   let res: Response | null = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt) await new Promise(r => setTimeout(r, 1200 * attempt));
@@ -904,7 +915,7 @@ export async function fetchLendVaultPositions(): Promise<LendVaultPosition[]> {
       supplyDecimals,
       liqThreshold: Number(vault.liquidationThreshold ?? 0) / 1000,
       collateralFactor: Number(vault.collateralFactor ?? 0) / 1000 || undefined,
-      target: LTV_TARGETS[sym] ?? 0,
+      target: targets[sym] ?? 0,
       debtMint: String(borrow.address ?? stable.mint),
       debtSymbol: stable.symbol,
       debtDecimals: Number(borrow.decimals ?? stable.decimals),

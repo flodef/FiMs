@@ -7,7 +7,8 @@ import { fetchJupiter } from "./sources/jupiter.js";
 import { fetchKamino } from "./sources/kamino.js";
 import { fetchJupiterPrices, livePriceRow } from "./sources/prices.js";
 import { fetchSanctum, type SanctumRaw } from "./sources/sanctum.js";
-import { getLastGood, lastGoodBypassed, offchainGet, setLastGood, trackedList } from "./storage.js";
+import { getLastGood, kvRead, lastGoodBypassed, offchainGet, setLastGood, trackedList } from "./storage.js";
+import { LTV_TARGETS_KV_KEY, mergeLtvTargets } from "./ltv-targets.js";
 import { WALLET } from "./config.js";
 import { RESTORE_TOKENS } from "./rebalance/plan.js";
 import type {
@@ -266,10 +267,43 @@ async function fetchChain(): Promise<ChainData> {
 
 const chainDataOk = (d: ChainData) => d != null && typeof d === "object";
 
+// ---- frozen-price detection -------------------------------------------------
+// SOL and JLP reprice every few seconds on a live market — a bit-for-bit identical
+// price across samples spanning 30+ min means the feed is frozen upstream (indexer
+// or cache stuck) even though the HTTP fetch "succeeds". In-memory: detection needs
+// two samples anyway, so a cold start simply re-arms it.
+const FROZEN_MS = 30 * 60_000;
+const priceTracker = new Map<string, { value: number; since: number }>();
+const SOL_MINT = "So11111111111111111111111111111111111111112";
+const JLP_MINT = "27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4";
+const JUPSOL_MINT = "jupSoLaHXQiZZTSfEWMTRRgpnyFm8f6sZdosWBjx93v";
+/** collateral-critical prices — a freeze or absence in any of them makes LTV math untrustworthy */
+const WATCHED_PRICES: [string, string][] = [
+  ["SOL", SOL_MINT],
+  ["JLP", JLP_MINT],
+  ["JupSOL", JUPSOL_MINT],
+];
+
+/** Returns the since-timestamp when the exact same price has been repeating for
+ *  FROZEN_MS, null while the price moves. Exported for tests. */
+export function frozenSince(mint: string, price: number, now: number): number | null {
+  const t = priceTracker.get(mint);
+  if (!t || t.value !== price) {
+    priceTracker.set(mint, { value: price, since: now });
+    return null;
+  }
+  return now - t.since >= FROZEN_MS ? t.since : null;
+}
+
+/** Test hook — wipe the in-memory tracker. */
+export function resetPriceTracker(): void {
+  priceTracker.clear();
+}
+
 export async function fetchInputs(): Promise<Inputs> {
   const env = (k: string) => process.env[k] ?? "";
 
-  const [tracked, offchain] = await Promise.all([trackedList(), offchainGet()]);
+  const [tracked, offchain, ltvStored] = await Promise.all([trackedList(), offchainGet(), kvRead(LTV_TARGETS_KV_KEY)]);
 
   const [jup, kam, san, def, extras, circ, chain] = await Promise.all([
     withLastGood<PositionRow[]>(
@@ -331,10 +365,12 @@ export async function fetchInputs(): Promise<Inputs> {
     kamino: mk(kam),
     sanctum: mk(san),
     defi: mk(def),
+    prices: { ok: true, stale: false, at: Date.now() },
   };
 
   // ---- live Jupiter prices → override a copy of today's Price row (best-effort) ----
   // mint map comes from the static TOKENS table (Tokens!A2:C), not the sheet fetch
+  let pricesStale: { at: number; reason: string } | null = null;
   let defiOut: DefiData = defi;
   if (defi.priceHeaders.length > 1 && defi.priceRows.length > 0) {
     try {
@@ -342,6 +378,16 @@ export async function fetchInputs(): Promise<Inputs> {
         env("JUPITER_API_KEY"),
         TOKENS.map(t => t.mint),
       );
+      const nowMs = Date.now();
+      for (const [sym, mint] of WATCHED_PRICES) {
+        const p = usd[mint];
+        if (!(p != null && p > 0)) {
+          pricesStale = { at: defi.priceLastUpdated || nowMs, reason: `${sym} missing from live feed` };
+          continue;
+        }
+        const fz = frozenSince(mint, p, nowMs);
+        if (fz != null) pricesStale = { at: fz, reason: `${sym} price frozen` };
+      }
       const sheetRow = defi.priceRows[0] ?? [];
       const live = livePriceRow(defi.priceHeaders, sheetRow, TOKENS, usd);
       if (live) {
@@ -358,8 +404,12 @@ export async function fetchInputs(): Promise<Inputs> {
               : defi.walletPrices,
         };
       }
-    } catch {
-      /* price API hiccup — sheet prices stay */
+    } catch (e) {
+      /* price API hiccup — sheet prices stay, but they refresh once a day: stale for LTV purposes */
+      pricesStale = {
+        at: defi.priceLastUpdated || Date.now(),
+        reason: `live price feed unreachable (${e instanceof Error ? e.message.slice(0, 60) : "error"})`,
+      };
     }
   }
 
@@ -384,6 +434,12 @@ export async function fetchInputs(): Promise<Inputs> {
     defiOut = { ...defiOut, fimsSource: "sheet" };
   }
 
+  if (pricesStale) {
+    sources.prices = { ok: true, stale: true, at: pricesStale.at, error: pricesStale.reason };
+  } else {
+    sources.prices = { ok: true, stale: false, at: Date.now() };
+  }
+
   return {
     fetchedAt: Date.now(),
     positions,
@@ -394,6 +450,7 @@ export async function fetchInputs(): Promise<Inputs> {
     walletTokens,
     stakedJup,
     offchain,
+    ltvTargets: mergeLtvTargets(ltvStored),
   };
 }
 

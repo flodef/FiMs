@@ -9,6 +9,7 @@ import { PlanInfo, RunActions, StageList } from "./plan-ui";
 import { api } from "./wallet/shared";
 import { WalletShell } from "./wallet/WalletShell";
 import { useStageRunner } from "./wallet/useStageRunner";
+import { useKaminoAdjustments } from "../hooks/useKaminoAdjustments";
 
 const LS_KEY = "fims-topup";
 
@@ -97,6 +98,8 @@ function Inner({
     onDone,
   });
   const { plan, states, unfinished, loadPlan } = r;
+
+  useKaminoAdjustments(plan, states);
 
   // re-plan (debounced) when the amount/source/card changes. An unfinished run
   // normally freezes the plan (its stages are mid-flight) — but a run with
