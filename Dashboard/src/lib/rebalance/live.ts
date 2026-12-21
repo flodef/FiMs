@@ -120,6 +120,9 @@ export async function fetchLendPositions(): Promise<LendPosition[]> {
 export interface KaminoUsdg {
   amount: number; // USDG units
   reserve: string;
+  /** freely withdrawable liquidity in the reserve (supply − borrow, clamped ≥ 0)
+   *  — a fully-utilised pool returns 0 and withdrawals fail on-chain */
+  available: number;
 }
 
 export async function fetchKaminoUsdg(): Promise<KaminoUsdg> {
@@ -148,7 +151,7 @@ export async function fetchKaminoUsdg(): Promise<KaminoUsdg> {
       if (raw > (best?.raw ?? 0)) best = { reserve: d.depositReserve, raw };
     }
   }
-  if (!best) return { amount: 0, reserve: "" };
+  if (!best) return { amount: 0, reserve: "", available: 0 };
   // exchange rate via metrics history (same as sources/kamino.ts)
   let rate = 1;
   try {
@@ -162,7 +165,9 @@ export async function fetchKaminoUsdg(): Promise<KaminoUsdg> {
   } catch {
     /* keep 1 */
   }
-  return { amount: best.raw / 1e6 / rate, reserve: best.reserve };
+  const metrics = byAddr[best.reserve] ?? {};
+  const available = Math.max(0, Number(metrics.totalSupply ?? 0) - Number(metrics.totalBorrow ?? 0));
+  return { amount: best.raw / 1e6 / rate, reserve: best.reserve, available };
 }
 
 export async function getPlan(): Promise<RebalancePlan> {
@@ -203,7 +208,7 @@ export async function getTopupPlan(
     return plan;
   }
   const kamino = await fetchKaminoUsdg();
-  const plan = buildTopupPlan(usdt, kamino.amount, card);
+  const plan = buildTopupPlan(usdt, kamino.amount, card, kamino.available);
   await annotateWithQuotes(plan).catch(() => {});
   return plan;
 }

@@ -101,7 +101,11 @@ async function simulateOrFail(tx: string, slippageBps?: number) {
   if (!s.ok) {
     const raw = `simulation failed: ${JSON.stringify(s.err)}\n${s.logsTail.slice(-5).join("\n")}`;
     const nice = explainSimFailure(s.err, s.logsTail, slippageBps);
-    throw new HttpError(422, nice ? `${nice}\n${raw}` : raw);
+    // A recognised failure shows ONLY the actionable message — appending the
+    // raw program-log dump after it buries the explanation under a wall of
+    // red text on a phone screen. Unrecognised errors keep the raw output:
+    // it is the only diagnostic available.
+    throw new HttpError(422, nice ?? raw);
   }
   return s;
 }

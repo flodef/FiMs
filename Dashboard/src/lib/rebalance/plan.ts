@@ -411,7 +411,12 @@ export const TOPUP_MAX_USDT = 10_000;
  * Pure top-up plan: withdraw USDG from Kamino → swap all to USDT → send to the
  * Jupiter Spend address. USDG≈USDT≈USD so the requested USDT amount sizes all stages.
  */
-export function buildTopupPlan(usdt: number, kaminoUsdg: number, card: SpendCard = "jupiter"): RebalancePlan {
+export function buildTopupPlan(
+  usdt: number,
+  kaminoUsdg: number,
+  card: SpendCard = "jupiter",
+  kaminoAvailable?: number,
+): RebalancePlan {
   const plan: RebalancePlan = { positions: [], stages: [], kaminoUsdg, error: null };
   if (!Number.isFinite(usdt) || usdt < 1 || usdt > TOPUP_MAX_USDT) {
     plan.error = `Amount must be between 1 and ${TOPUP_MAX_USDT.toLocaleString("en-US")} USDT`;
@@ -419,6 +424,17 @@ export function buildTopupPlan(usdt: number, kaminoUsdg: number, card: SpendCard
   }
   if (kaminoUsdg + 1e-9 < usdt) {
     plan.error = `Insufficient Kamino USDG: need ~${usdt.toFixed(2)}, have ${kaminoUsdg.toFixed(2)}`;
+    return plan;
+  }
+  // Liquidity-crunch guard: the reserve's cash is what withdrawals actually
+  // draw on — a fully lent-out pool fails on-chain no matter how large the
+  // deposit is. Better to say so before any stage is built. Small tolerance:
+  // the metric is approximate (interest accrues between refreshes).
+  if (kaminoAvailable != null && kaminoAvailable + 1 < usdt) {
+    plan.error =
+      kaminoAvailable < 1
+        ? "Kamino's USDG pool is fully lent out right now — withdrawals cannot execute until borrowers repay. Your deposit is safe and keeps earning yield; try again later."
+        : `Kamino's USDG pool only has ~${kaminoAvailable.toFixed(2)} USDG of free liquidity right now — the rest is lent out. Try a smaller amount or again later; your deposit is safe and keeps earning yield.`;
     return plan;
   }
   plan.stages = [
@@ -1178,6 +1194,7 @@ export const slippageBpsFor = (inMint: string, outMint: string, requested?: numb
 };
 
 const JUP_PROGRAM = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4";
+const KLEND_PROGRAM = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
 
 /** Translate a known RPC simulation failure into an actionable English message;
  *  returns null for unrecognised errors (raw output is kept as-is). */
@@ -1191,6 +1208,15 @@ export function explainSimFailure(err: unknown, logsTail: string[], slippageBps?
   ) {
     const pct = slippageBps != null ? `${slippageBps / 100}%` : "the allowed slippage";
     return `Swap price moved more than ${pct} while preparing it — nothing was sent, your funds are still in your wallet. Tap Resume to retry with a fresh quote.`;
+  }
+  // Kamino KLend: InsufficientLiquidity (Custom 6008 / 0x1778) — the reserve's
+  // cash is fully borrowed out, withdrawals cannot execute until utilization
+  // drops. Not transient-slippage: retrying immediately hits the same wall.
+  if (
+    (/"Custom"\s*:\s*6008\b/.test(errStr) || /custom program error: 0x1778/i.test(logs)) &&
+    (errStr.includes(KLEND_PROGRAM) || logs.includes(KLEND_PROGRAM))
+  ) {
+    return "Kamino's pool is fully lent out right now — borrowers have taken all the available liquidity, so withdrawals cannot execute. Your deposit is safe and keeps earning yield; the high borrow rate pushes borrowers to repay, which is what frees liquidity. Try again later or with a smaller amount — nothing was sent.";
   }
   // SPL Token / Token-2022 insufficient funds; Jupiter InsufficientFunds (Custom 6024 / 0x1788)
   const jupInsufficient =

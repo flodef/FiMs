@@ -254,6 +254,25 @@ describe("top-up plan", () => {
     expect(plan.error).toContain("Insufficient Kamino USDG");
     expect(plan.stages).toHaveLength(0);
   });
+
+  test("liquidity crunch → plan-time error, no stages", () => {
+    // reserve fully lent out (screenshot case: freely available ≈ 0)
+    const drained = buildTopupPlan(100, 200_000, "jupiter", 0.04);
+    expect(drained.error).toContain("fully lent out");
+    expect(drained.error).toContain("safe");
+    expect(drained.stages).toHaveLength(0);
+    // partial liquidity: message carries the withdrawable amount
+    const partial = buildTopupPlan(100, 200_000, "jupiter", 42.5);
+    expect(partial.error).toContain("~42.50");
+    expect(partial.error).toContain("smaller amount");
+    expect(partial.stages).toHaveLength(0);
+    // enough liquidity → plan proceeds
+    expect(buildTopupPlan(50, 200_000, "jupiter", 1_000).error).toBeNull();
+    // boundary tolerance: available within 1 unit of the ask still passes
+    expect(buildTopupPlan(50, 200_000, "jupiter", 49.5).error).toBeNull();
+    // no liquidity info (undefined) → guard skipped entirely
+    expect(buildTopupPlan(50, 200_000).error).toBeNull();
+  });
 });
 
 describe("top-up plan from Lend JLP", () => {
@@ -859,6 +878,24 @@ describe("explainSimFailure", () => {
     // Jupiter InsufficientFunds (Custom 6024 / 0x1788)
     const jupNoFunds = [`Program ${JUP} invoke [1]`, `Program ${JUP} failed: custom program error: 0x1788`];
     expect(explainSimFailure({ InstructionError: [3, { Custom: 6024 }] }, jupNoFunds)).toContain("Not enough balance");
+  });
+
+  test("Kamino Custom 6008 → liquidity-crunch message", () => {
+    const KLEND = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
+    const logs = [
+      "Program log: Instruction: WithdrawObligationCollateralAndRedeemReserveCollateralV2",
+      "Program log: Withdraw liquidity amount 106944442 cannot exceed the freely available amount 38858",
+      `Program ${KLEND} failed: custom program error: 0x1778`,
+    ];
+    const err = { InstructionError: [5, { Custom: 6008 }] };
+    const msg = explainSimFailure(err, logs)!;
+    expect(msg).toContain("fully lent out");
+    expect(msg).toContain("nothing was sent");
+    expect(msg).toContain("safe");
+    // err-only detection without the hex log line
+    expect(explainSimFailure(err, [`Program ${KLEND} invoke [1]`])).toContain("fully lent out");
+    // Custom 6008 without the KLend program id → not recognised
+    expect(explainSimFailure(err, ["Program xyz failed"])).toBeNull();
   });
 
   test("unrecognised error → null (raw output kept)", () => {
