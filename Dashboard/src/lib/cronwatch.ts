@@ -44,6 +44,13 @@ export const CRONWATCH_IGNORE_DEFAULT: number[] = [
   8470030, // Bill Subscriptions (dev)
   7774906, // Check late missions (dev)
   7774707, // Retry emails (dev)
+  // wallet-v3 keeper/monitor jobs — deliberately paused while the DB restoration
+  // is pending (Jan 2026): strategy schema missing, CUSTODIAL_KEYPAIR unconfigured.
+  // Remove these when the restoration todo re-enables the crons.
+  8587518, // FiMs Strategy Keeper (prod)
+  8587519, // FiMs Strategy Monitor (prod)
+  9120495, // FiMs Leveraged Keeper (prod)
+  9120496, // FiMs Leveraged Monitor (prod)
 ];
 
 export function auditCronJobs(jobs: CronJobEntry[], ignoreIds: Set<number>, now: number): CronAnomaly[] {
