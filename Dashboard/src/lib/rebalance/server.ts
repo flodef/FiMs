@@ -21,6 +21,7 @@ import {
   getPlan,
   getRestorePlan,
   getTopupPlan,
+  jupQuote,
   type TopupSource,
   rpc,
   sendTxAndConfirm,
@@ -39,13 +40,16 @@ import {
   buildSwitchPlan,
   distributeRepayRaw,
   explainSimFailure,
+  POSITION_CREATION_LAMPORTS,
   resolveTargetPositionId,
   RISKY_STABLES,
   RESTORE_MAX_USD,
   RESTORE_TOKENS,
   slippageBpsFor,
+  switchCost,
   TOPUP_MAX_USDT,
   type LendOp,
+  type SwitchCost,
   type PlanStage,
   type RebalancePlan,
   type RebalanceKey,
@@ -573,6 +577,8 @@ export interface SwitchOption {
   minimumBorrowing: number;
   existingPositionId: number;
   risk?: string;
+  /** one-time cost of switching the current debt onto this vault — null until measured */
+  cost?: SwitchCost | null;
 }
 
 export interface SwitchOptions {
@@ -588,6 +594,57 @@ export interface SwitchOptions {
   } | null;
   options: SwitchOption[];
   error: string | null;
+}
+
+const WSOL_MINT = "So11111111111111111111111111111111111111112";
+const COST_CACHE_MS = 5 * 60_000;
+const CONVERSION_PROBE_USD = 25_000;
+
+/** Short-lived cache for conversion-cost ratios / SOL price — the two parallel
+ *  switch-options calls (JLP + JupSOL) share the same pairs, halving the quote burst. */
+const costCache = new Map<string, { at: number; value: number | null }>();
+const cached = <T extends number | null>(key: string): { hit: boolean; value: T | null } => {
+  const hit = costCache.get(key);
+  if (hit && Date.now() - hit.at < COST_CACHE_MS) return { hit: true, value: hit.value as T | null };
+  return { hit: false, value: null };
+};
+const storeCache = (key: string, value: number | null) => costCache.set(key, { at: Date.now(), value });
+
+/** Stable→stable conversion-cost ratio measured with a live ExactIn probe quote at a
+ *  fixed reference size: (in − out) / in. Linear scaling in size is an approximation —
+ *  measured impact stays flat across the sizes these positions carry (10k–50k). Negative
+ *  ratio = the route nets more out than in (favorable arbitrage direction). */
+async function conversionCostRatio(inMint: string, outMint: string): Promise<number | null> {
+  if (inMint === outMint) return 0;
+  const key = `conv:${inMint}:${outMint}`;
+  const hit = cached<number>(key);
+  if (hit.hit) return hit.value;
+  let ratio: number | null;
+  try {
+    const probe = Math.round(CONVERSION_PROBE_USD * 1e6);
+    const q = await jupQuote(inMint, outMint, probe, "ExactIn", 1);
+    ratio = (q.inAmount - q.outAmount) / q.inAmount;
+  } catch {
+    ratio = null;
+  }
+  storeCache(key, ratio);
+  return ratio;
+}
+
+/** Live SOL price in USD via a 1-SOL WSOL→USDC probe quote. */
+async function solPriceUsd(): Promise<number | null> {
+  const key = "solpx";
+  const hit = cached<number>(key);
+  if (hit.hit) return hit.value;
+  let px: number | null;
+  try {
+    const q = await jupQuote(WSOL_MINT, USDC_MINT, 1e9, "ExactIn", 1);
+    px = q.outAmount / 1e6;
+  } catch {
+    px = null;
+  }
+  storeCache(key, px);
+  return px;
 }
 
 /** Vaults the position of `key` could switch to — same collateral, allowlisted stable. */
@@ -619,19 +676,39 @@ export async function switchOptionsAction(key: RebalanceKey): Promise<SwitchOpti
       };
     })
     .sort((a, b) => a.borrowRateBps - b.borrowRateBps);
+  const current = cur
+    ? {
+        vaultId: cur.vaultId,
+        positionId: cur.positionId,
+        borrowSymbol: cur.debtSymbol,
+        borrowRateBps: curMeta?.borrowRate ?? 0,
+        debtUsd: cur.debt * cur.debtPriceUsd,
+        ltv: cur.collateralUsd > 0 ? (cur.debt * cur.debtPriceUsd) / cur.collateralUsd : 0,
+        collateralUsd: cur.collateralUsd,
+      }
+    : null;
+  // One-time switch cost per option: stable→stable conversion of the whole debt
+  // (the borrowed target stable must be converted back into the old one to repay)
+  // + the fixed position-creation rent when no position exists on the target yet.
+  if (current) {
+    const curMint = usdStable(current.borrowSymbol)?.mint;
+    const solPx = await solPriceUsd();
+    const creationSol = POSITION_CREATION_LAMPORTS / 1e9;
+    await Promise.all(
+      options.map(async o => {
+        if (o.vaultId === current.vaultId || !curMint) {
+          o.cost = null;
+          return;
+        }
+        const ratio = await conversionCostRatio(o.borrowMint, curMint);
+        const conversionUsd = ratio != null ? current.debtUsd * ratio : null;
+        o.cost = switchCost(conversionUsd, o.existingPositionId ? 0 : creationSol, solPx);
+      }),
+    );
+  }
   return {
     key,
-    current: cur
-      ? {
-          vaultId: cur.vaultId,
-          positionId: cur.positionId,
-          borrowSymbol: cur.debtSymbol,
-          borrowRateBps: curMeta?.borrowRate ?? 0,
-          debtUsd: cur.debt * cur.debtPriceUsd,
-          ltv: cur.collateralUsd > 0 ? (cur.debt * cur.debtPriceUsd) / cur.collateralUsd : 0,
-          collateralUsd: cur.collateralUsd,
-        }
-      : null,
+    current,
     options,
     error: cur ? null : `no ${key} borrow position found`,
   };

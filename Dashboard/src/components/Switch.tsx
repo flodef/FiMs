@@ -1,6 +1,7 @@
 import { IconAlertTriangle, IconArrowLeft, IconCheck, IconChevronRight, IconRefresh } from "@tabler/icons-react";
 import { useEffect, useRef, useState } from "react";
 import { fmtNum, fmtPct } from "../lib/format";
+import { switchBreakevenDays, type SwitchCost } from "../lib/rebalance/plan";
 import type { PlanStage } from "../lib/rebalance/plan";
 import { Card, CardTitle } from "./ui";
 import { PlanInfo, RunActions, StageList } from "./plan-ui";
@@ -22,6 +23,7 @@ interface SwitchOption {
   minimumBorrowing: number;
   existingPositionId: number;
   risk?: string;
+  cost?: SwitchCost | null;
 }
 interface SwitchOptions {
   key: Key;
@@ -261,8 +263,38 @@ function Inner({
                     )}
                     <span>liquidity ${fmtNum((v.borrowable / 1e6) * 1, 0)}</span>
                     <span>max LTV {fmtPct(v.collateralFactor, 0)}</span>
-                    <span>{v.existingPositionId ? "existing position" : "new position"}</span>
+                    {v.existingPositionId ? (
+                      <span>existing position</span>
+                    ) : (
+                      <span>
+                        new position
+                        {v.cost?.creationSol ? ` (+${v.cost.creationSol.toFixed(4)} SOL)` : ""}
+                      </span>
+                    )}
                   </div>
+                  {!isCurrent && v.cost && (
+                    <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2 text-[11px]">
+                      <span className="text-muted">
+                        switch cost ≈ ${fmtNum(v.cost.totalUsd, 2)}
+                        {v.cost.conversionUsd != null &&
+                          ` (conversion ${v.cost.conversionUsd >= 0 ? `$${fmtNum(v.cost.conversionUsd, 2)}` : `−$${fmtNum(Math.abs(v.cost.conversionUsd), 2)}`}${v.cost.creationUsd ? ` + creation $${fmtNum(v.cost.creationUsd, 2)}` : ""})`}
+                      </span>
+                      {(() => {
+                        if (v.cost.totalUsd <= 0 && gain > 0)
+                          return <span className="font-semibold text-ok">profitable immediately</span>;
+                        const days = switchBreakevenDays(v.cost.totalUsd, gain);
+                        if (days == null)
+                          return gain > 0 ? null : (
+                            <span className="font-semibold text-warn">never pays back — rate is worse</span>
+                          );
+                        return (
+                          <span className={days <= 60 ? "font-semibold text-ok" : "text-warn"}>
+                            pays back in {days < 1 ? "<1" : fmtNum(days, 0)} day{days >= 2 ? "s" : ""}
+                          </span>
+                        );
+                      })()}
+                    </div>
+                  )}
                   {v.risk && !isCurrent && <div className="mt-0.5 text-[10px] leading-tight text-warn">{v.risk}</div>}
                 </button>
               );

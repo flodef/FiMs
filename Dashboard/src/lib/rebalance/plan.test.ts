@@ -12,6 +12,8 @@ import {
   priorityMicroLamports,
   RESTORE_TOKENS,
   slippageBpsFor,
+  switchBreakevenDays,
+  switchCost,
   TOPUP_MAX_USDT,
   type PlanPositionInput,
 } from "./plan";
@@ -1270,5 +1272,39 @@ describe("resolveTargetPositionId", () => {
   test("positions in other vaults are ignored; none → 0 (create)", () => {
     expect(resolveTargetPositionId([pos(50, 161, 9999)], 8, 0)).toBe(0);
     expect(resolveTargetPositionId([], 8, 0)).toBe(0);
+  });
+});
+
+describe("switchCost", () => {
+  test("assembles conversion + creation into the total", () => {
+    const c = switchCost(30, 0.0137, 140);
+    expect(c.conversionUsd).toBe(30);
+    expect(c.creationUsd).toBeCloseTo(1.918, 2);
+    expect(c.totalUsd).toBeCloseTo(31.918, 2);
+  });
+  test("existing position zeroes the creation leg", () => {
+    const c = switchCost(30, 0, 140);
+    expect(c.totalUsd).toBe(30);
+  });
+  test("negative conversion (favorable direction) lowers the total", () => {
+    const c = switchCost(-55, 0.0137, 140);
+    expect(c.totalUsd).toBeCloseTo(-53.082, 2);
+  });
+  test("null components are treated as zero in the total but stay null", () => {
+    const c = switchCost(null, 0.0137, null);
+    expect(c.conversionUsd).toBeNull();
+    expect(c.creationUsd).toBeNull();
+    expect(c.totalUsd).toBe(0);
+  });
+});
+
+describe("switchBreakevenDays", () => {
+  test("cost recovered in proportion of the yearly saving", () => {
+    expect(switchBreakevenDays(36.5, 365)).toBeCloseTo(36.5, 1);
+    expect(switchBreakevenDays(10, 1000)).toBeCloseTo(3.65, 1);
+  });
+  test("no saving or worse rate → null", () => {
+    expect(switchBreakevenDays(30, 0)).toBeNull();
+    expect(switchBreakevenDays(30, -100)).toBeNull();
   });
 });

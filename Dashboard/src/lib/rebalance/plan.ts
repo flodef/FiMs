@@ -952,6 +952,47 @@ export function resolveTargetPositionId(
   return best?.positionId ?? 0;
 }
 
+/** Rent+fee cost of creating a Jupiter Lend borrow position (NFT mint + metadata +
+ *  position account), measured by mainnet simulation of `getInitPositionIx` on
+ *  2026-12-21 — identical across vaults (fixed account sizes). Display-only estimate;
+ *  a Fluid upgrade could drift it, worst case the estimate is stale by cents. */
+export const POSITION_CREATION_LAMPORTS = 13_705_275;
+
+/** Cost breakdown of moving a position's debt to another counterparty. */
+export interface SwitchCost {
+  /** one-time stable→stable conversion cost in USD (negative = conversion pays you) —
+   *  null when no live quote was available */
+  conversionUsd: number | null;
+  /** position-creation cost in SOL — 0 when a position already exists on the target vault */
+  creationSol: number;
+  /** creationSol valued in USD — null when no SOL price was available */
+  creationUsd: number | null;
+  /** best-known one-time total in USD (null components treated as 0) */
+  totalUsd: number;
+}
+
+/** Pure assembly of a SwitchCost from its measured parts. */
+export function switchCost(
+  conversionUsd: number | null,
+  creationSol: number,
+  solPriceUsd: number | null,
+): SwitchCost {
+  const creationUsd = solPriceUsd != null ? creationSol * solPriceUsd : null;
+  return {
+    conversionUsd,
+    creationSol,
+    creationUsd,
+    totalUsd: (conversionUsd ?? 0) + (creationUsd ?? 0),
+  };
+}
+
+/** Days until a one-time switch cost is repaid by the yearly rate saving —
+ *  null when the saving doesn't cover the cost (or no saving at all). */
+export function switchBreakevenDays(totalCostUsd: number, savePerYearUsd: number): number | null {
+  if (savePerYearUsd <= 0) return null;
+  return (totalCostUsd / savePerYearUsd) * 365;
+}
+
 /** Hardcoded risk notes for stables with structural caveats. */
 export const RISKY_STABLES: Record<string, string> = {
   USDGO:
