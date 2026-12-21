@@ -1,9 +1,8 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import { alertLevelWithHysteresis, computeDashboard, hotBorrowRates, type AlertLevel } from "../src/lib/compute.js";
 import { BORROW_RATE_ALERT_APY } from "../src/lib/config.js";
 import { fetchInputs } from "../src/lib/server.js";
 import { getAlertState, setAlertState } from "../src/lib/storage.js";
-import { sendJson, sendMail, sendPush, type PushResult, type VercelRequest, type VercelResponse } from "./_lib.js";
+import { cronSecretOk, sendJson, sendMail, sendPush, type PushResult, type VercelRequest, type VercelResponse } from "./_lib.js";
 
 export const config = { maxDuration: 60 };
 
@@ -16,26 +15,12 @@ interface AlertEntry {
 }
 type AlertState = Record<string, AlertEntry>;
 
-const secretOk = (req: VercelRequest): boolean => {
-  const expected = process.env.CRON_SECRET ?? "";
-  if (!expected) return false;
-  const auth = req.headers.authorization;
-  const bearer = Array.isArray(auth) ? auth[0] : auth;
-  const header = req.headers["x-cron-secret"];
-  const xcron = Array.isArray(header) ? header[0] : header;
-  const provided = bearer?.startsWith("Bearer ") ? bearer.slice(7) : xcron;
-  if (!provided) return false;
-  const a = createHash("sha256").update(provided).digest();
-  const b = createHash("sha256").update(expected).digest();
-  return timingSafeEqual(a, b);
-};
-
 const pct = (v: number) => `${(v * 100).toFixed(2)}%`;
 const shortAddr = (w?: string | null) => (w && w.length > 12 ? `${w.slice(0, 4)}…${w.slice(-4)}` : (w ?? ""));
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== "GET" && req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
-  if (!secretOk(req)) return sendJson(res, 401, { error: "unauthorized" });
+  if (!cronSecretOk(req)) return sendJson(res, 401, { error: "unauthorized" });
 
   // ?testMail=1 — send one test e-mail and return, no alert logic
   const testMail = req.query?.testMail;

@@ -8,6 +8,7 @@ import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import cron from "./api/cron.js";
+import cronwatch from "./api/cronwatch.js";
 import configApi from "./api/config.js";
 import dashboard from "./api/dashboard.js";
 import login from "./api/login.js";
@@ -28,6 +29,7 @@ const routes: Record<string, Handler> = {
   "/api/logout": logout,
   "/api/dashboard": dashboard,
   "/api/cron": cron,
+  "/api/cronwatch": cronwatch,
   "/api/offchain": offchain,
   "/api/ltv-targets": ltvTargets,
   "/api/positions": positions,

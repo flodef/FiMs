@@ -211,15 +211,21 @@ export async function getAlertState<T>(): Promise<T | null> {
   }
 }
 
-export async function setAlertState(state: unknown): Promise<void> {
-  const unchanged = JSON.stringify(kvMem.get(ALERT_STATE_KEY) ?? null) === JSON.stringify(state);
-  kvSetMem(ALERT_STATE_KEY, state);
-  if (unchanged) return; // cron writes every run — only wake Neon when the state actually changes
+/** Memory-first write that only wakes Neon when the value actually changed — for cron-written state keys. */
+export async function kvWriteIfChanged(key: string, state: unknown): Promise<void> {
+  const unchanged = JSON.stringify(kvMem.get(key) ?? null) === JSON.stringify(state);
+  kvSetMem(key, state);
+  if (unchanged) return;
   try {
-    await kvSet(ALERT_STATE_KEY, state);
+    await kvSet(key, state);
   } catch {
     // best effort
   }
+}
+
+export async function setAlertState(state: unknown): Promise<void> {
+  // cron writes every run — only wake Neon when the state actually changes
+  await kvWriteIfChanged(ALERT_STATE_KEY, state);
 }
 
 export interface TrackedInput {

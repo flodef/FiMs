@@ -23,6 +23,22 @@ export const sendJson = (res: VercelResponse, code: number, body: unknown) => {
   res.status(code).json(body);
 };
 
+
+/** Shared Bearer/x-cron-secret check for cron endpoints (timing-safe). */
+export function cronSecretOk(req: VercelRequest): boolean {
+  const expected = process.env.CRON_SECRET ?? "";
+  if (!expected) return false;
+  const auth = req.headers.authorization;
+  const bearer = Array.isArray(auth) ? auth[0] : auth;
+  const header = req.headers["x-cron-secret"];
+  const xcron = Array.isArray(header) ? header[0] : header;
+  const provided = bearer?.startsWith("Bearer ") ? bearer.slice(7) : xcron;
+  if (!provided) return false;
+  const a = sha256(provided);
+  const b = sha256(expected);
+  return timingSafeEqual(a, b);
+}
+
 export function readBody(req: VercelRequest): Record<string, unknown> {
   const b = req.body;
   if (b && typeof b === "object") return b as Record<string, unknown>;
