@@ -29,10 +29,11 @@ const stageDetail = (s: PlanStage) => {
   }
   if (s.type === "spend-transfer") {
     const card = SPEND_CARDS[s.card ?? "jupiter"];
-    return `send ≈ ${s.usdt.toFixed(2)} USDT to ${card.label} ${short(card.address)}`;
+    return `send ≈ ${s.usdt.toFixed(2)} ${s.token ?? "USDT"} to ${card.label} ${short(card.address)}`;
   }
+  if (s.type === "swap-mint") return `≈ ${s.amount.toFixed(2)} ${s.inSymbol} → ${s.outSymbol}`;
   if (s.type === "lend-collateral") return `−${Math.abs(s.amount).toFixed(2)} JLP collateral`;
-  if (s.type === "lend-borrow") return `borrow ≈ ${s.usdt.toFixed(2)} USDT on the ${s.key} position`;
+  if (s.type === "lend-borrow") return `borrow ≈ ${s.amount.toFixed(2)} ${s.debtSymbol} on the ${s.key} position`;
   if (s.type === "swap-any") {
     const inAmt = (s.estIn ?? s.amount).toFixed(2);
     return s.estOut != null ? `≈ ${inAmt} JLP → ≈ ${s.estOut.toFixed(2)} USDT` : `≈ ${inAmt} JLP → USDT`;

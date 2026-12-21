@@ -190,7 +190,25 @@ export async function getTopupPlan(
     const key = source === "borrow-jlp" ? "JLP" : "JupSOL";
     const [vaults, kamino] = await Promise.all([fetchLendVaultPositions(), fetchKaminoUsdg()]);
     const vault = vaults.find(v => v.key === key);
-    return buildTopupPlanBorrow({ usdt, vault, kaminoUsdg: kamino.amount, card });
+    // cards accept USDT and USDC directly — any other borrowed stable is
+    // converted to USDC, with the borrow sized so the swap output covers the
+    // target even at worst-case slippage
+    let borrowAmount: number | undefined;
+    if (vault && vault.debtSymbol !== "USDT" && vault.debtSymbol !== "USDC" && Number.isFinite(usdt) && usdt > 0) {
+      const stable = usdStable(vault.debtSymbol);
+      if (stable) {
+        const sized = await sizeMintSwapForTarget({
+          targetMint: USDC_MINT,
+          targetDecimals: 6,
+          sourceMint: vault.debtMint,
+          sourceDecimals: vault.debtDecimals,
+          targetAmount: usdt,
+          slippageBps,
+        }).catch(() => null);
+        borrowAmount = sized?.sourceAmount;
+      }
+    }
+    return buildTopupPlanBorrow({ usdt, vault, kaminoUsdg: kamino.amount, borrowAmount, slippageBps, card });
   }
   if (source === "lend") {
     const [vaults, kamino] = await Promise.all([fetchLendVaultPositions(), fetchKaminoUsdg()]);
@@ -480,20 +498,25 @@ export async function buildLendTxFitted(
  * USDT transfer to the card deposit address: idempotent dest ATA create +
  * transferChecked from the wallet's USDT ATA. Same probe-sim → tight CU budget.
  */
-export async function buildSpendTransferTx(amountUsdt: number, card: SpendCard = "jupiter"): Promise<LendTxResult> {
+export async function buildSpendTransferTx(
+  amount: number,
+  card: SpendCard = "jupiter",
+  mint: string = USDT_MINT,
+): Promise<LendTxResult> {
   const connection = rpc();
-  const raw = Math.round(amountUsdt * 10 ** DECIMALS);
+  // card stables are all 6-decimal (USDT, USDC)
+  const raw = Math.round(amount * 10 ** DECIMALS);
   if (!(raw > 0)) throw new Error("spend-transfer: amount must be > 0");
   const dest = SPEND_CARDS[card] ?? SPEND_CARDS.jupiter;
-  const usdtMint = new PublicKey(USDT_MINT);
-  const walletAta = getAssociatedTokenAddressSync(usdtMint, WALLET_PUB);
+  const tokenMint = new PublicKey(mint);
+  const walletAta = getAssociatedTokenAddressSync(tokenMint, WALLET_PUB);
   const destPub = new PublicKey(dest.address);
   // Jupiter's spend address is off-curve (PDA) → allowOwnerOffCurve required;
   // Nexo's deposit address is a regular on-curve wallet.
-  const destAta = getAssociatedTokenAddressSync(usdtMint, destPub, dest.offCurve);
+  const destAta = getAssociatedTokenAddressSync(tokenMint, destPub, dest.offCurve);
   const ixs = [
-    createAssociatedTokenAccountIdempotentInstruction(WALLET_PUB, destAta, destPub, usdtMint),
-    createTransferCheckedInstruction(walletAta, usdtMint, destAta, WALLET_PUB, raw, DECIMALS),
+    createAssociatedTokenAccountIdempotentInstruction(WALLET_PUB, destAta, destPub, tokenMint),
+    createTransferCheckedInstruction(walletAta, tokenMint, destAta, WALLET_PUB, raw, DECIMALS),
   ];
   return finalizeTx(connection, ixs);
 }
@@ -917,6 +940,31 @@ export async function sizeSourceForTarget(
   return { sourceAmount: sourceRaw / 10 ** s.decimals, estTargetOut: T0 / 10 ** t.decimals };
 }
 
+/**
+ * Mint-based generalization of sizeSourceForTarget — the borrow-conversion path
+ * deals with arbitrary vault debt tokens that are not in RESTORE_TOKENS.
+ */
+export async function sizeMintSwapForTarget(opts: {
+  targetMint: string;
+  targetDecimals: number;
+  sourceMint: string;
+  sourceDecimals: number;
+  targetAmount: number;
+  slippageBps?: number;
+}): Promise<{ sourceAmount: number; estTargetOut: number }> {
+  const T_raw = Math.round(opts.targetAmount * 10 ** opts.targetDecimals);
+  const q1 = await jupQuote(opts.targetMint, opts.sourceMint, T_raw, "ExactIn");
+  const S0 = q1.outAmount;
+  if (!(S0 > 0)) throw new Error("quote: zero source output");
+  const q2 = await jupQuote(opts.sourceMint, opts.targetMint, S0, "ExactIn");
+  const T0 = q2.outAmount;
+  if (!(T0 > 0)) throw new Error("quote: zero target output");
+  const rate = T0 / S0;
+  const buffer = 1 + slippageBpsFor(opts.sourceMint, opts.targetMint, opts.slippageBps) / 10_000;
+  const sourceRaw = Math.ceil((T_raw / rate) * buffer);
+  return { sourceAmount: sourceRaw / 10 ** opts.sourceDecimals, estTargetOut: T0 / 10 ** opts.targetDecimals };
+}
+
 /** User's Jupiter Earn EURC balance (units) — 0 when no position is found. */
 export async function fetchEarnEurc(): Promise<number> {
   const res = await fetch(`${JUP_LEND_API}/earn/positions?users=${WALLET}`, {
@@ -1029,26 +1077,28 @@ export async function buildLendCollateralTx(op: {
 }
 
 /**
- * Borrow `usdtRaw` raw USDT units against a lend position — operate with a
- * positive debt delta and zero collateral movement. The borrowed USDT lands in
- * the wallet's USDT ATA, created idempotently first (the SDK's ATA setup only
- * covers collateral moves).
+ * Borrow `debtRaw` raw debt-token units against a lend position — operate with
+ * a positive debt delta and zero collateral movement. The borrowed tokens land
+ * in the wallet's ATA of the debt mint, created idempotently first (the SDK's
+ * ATA setup only covers collateral moves).
  */
 export async function buildLendBorrowTx(op: {
   vaultId: number;
   positionId: number;
-  usdtRaw: number;
+  debtRaw: number;
+  debtMint: string;
 }): Promise<LendTxResult> {
   const connection = rpc();
   const { ixs, alts } = await lendTxForOps(connection, [
-    { vaultId: op.vaultId, positionId: op.positionId, deltaUsdt: 0, deltaRawUsdt: op.usdtRaw },
+    { vaultId: op.vaultId, positionId: op.positionId, deltaUsdt: 0, deltaRawUsdt: op.debtRaw },
   ]);
   if (!ixs.length) throw new Error("lend borrow: no instructions");
+  const mint = new PublicKey(op.debtMint);
   const ataIx = createAssociatedTokenAccountIdempotentInstruction(
     WALLET_PUB,
-    getAssociatedTokenAddressSync(new PublicKey(USDT_MINT), WALLET_PUB),
+    getAssociatedTokenAddressSync(mint, WALLET_PUB),
     WALLET_PUB,
-    new PublicKey(USDT_MINT),
+    mint,
   );
   const tx = await finalizeTx(connection, [ataIx, ...ixs], alts);
   if (tx.size > MAX_TX_BYTES) throw new Error(`lend borrow tx too large (${tx.size} B)`);

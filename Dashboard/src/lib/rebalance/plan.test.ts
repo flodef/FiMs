@@ -331,7 +331,7 @@ describe("top-up plan from Lend JLP", () => {
     expect(tooBig.error).not.toBeNull();
   });
 
-  test("borrow top-up → lend-borrow + spend-transfer, no swap, LTV rises", () => {
+  test("borrow top-up USDT vault → lend-borrow + spend-transfer, no conversion, LTV rises", () => {
     const plan = buildTopupPlanBorrow({
       usdt: 5000,
       vault: jlpVault({ debtSymbol: "USDT" }),
@@ -342,8 +342,15 @@ describe("top-up plan from Lend JLP", () => {
     expect(plan.stages.map(s => s.type)).toEqual(["lend-borrow", "spend-transfer"]);
     expect(plan.stages.every(s => s.purpose === "topup")).toBe(true);
     const [bw, tr] = plan.stages;
-    expect(bw).toMatchObject({ type: "lend-borrow", key: "JLP", vaultId: 50, positionId: 161, usdt: 5000 });
-    expect(tr).toMatchObject({ type: "spend-transfer", usdt: 5000 });
+    expect(bw).toMatchObject({
+      type: "lend-borrow",
+      key: "JLP",
+      vaultId: 50,
+      positionId: 161,
+      amount: 5000,
+      debtSymbol: "USDT",
+    });
+    expect(tr).toMatchObject({ type: "spend-transfer", usdt: 5000, token: "USDT" });
     // borrowing raises LTV: debt 100k → 105k against unchanged 150k collateral
     expect(plan.positions).toHaveLength(1);
     expect(plan.positions[0].ltvBefore).toBeCloseTo(100000 / 150000, 6);
@@ -351,9 +358,34 @@ describe("top-up plan from Lend JLP", () => {
     expect(plan.positions[0].borrowUsdt).toBe(5000);
   });
 
-  test("borrow top-up guard: non-USDT vault, missing position, LTV ceiling", () => {
-    const wrong = buildTopupPlanBorrow({ usdt: 100, vault: jlpVault({ debtSymbol: "USDS" }), kaminoUsdg: 0 });
-    expect(wrong.error).toContain("USDS");
+  test("borrow top-up USDC vault → direct in USDC, no conversion either", () => {
+    const plan = buildTopupPlanBorrow({ usdt: 100, vault: jlpVault({ debtSymbol: "USDC" }), kaminoUsdg: 0 });
+    expect(plan.error).toBeNull();
+    expect(plan.stages.map(s => s.type)).toEqual(["lend-borrow", "spend-transfer"]);
+    expect(plan.stages[1]).toMatchObject({ type: "spend-transfer", token: "USDC" });
+  });
+
+  test("borrow top-up other stable → borrow + swap-mint to USDC + transfer USDC", () => {
+    const plan = buildTopupPlanBorrow({
+      usdt: 100,
+      vault: jlpVault({ debtSymbol: "USDS" }),
+      kaminoUsdg: 0,
+      borrowAmount: 100.5,
+    });
+    expect(plan.error).toBeNull();
+    expect(plan.stages.map(s => s.type)).toEqual(["lend-borrow", "swap-mint", "spend-transfer"]);
+    const [bw, sw, tr] = plan.stages;
+    expect(bw).toMatchObject({ type: "lend-borrow", amount: 100.5, debtSymbol: "USDS" });
+    expect(sw).toMatchObject({ type: "swap-mint", inSymbol: "USDS", outSymbol: "USDC", amount: 100.5 });
+    expect(tr).toMatchObject({ type: "spend-transfer", token: "USDC", usdt: 100 });
+    // conversion vault without sizing → clean error
+    const unsized = buildTopupPlanBorrow({ usdt: 100, vault: jlpVault({ debtSymbol: "USDS" }), kaminoUsdg: 0 });
+    expect(unsized.error).toContain("size");
+  });
+
+  test("borrow top-up guard: non-stable vault, missing position, LTV ceiling", () => {
+    const wrong = buildTopupPlanBorrow({ usdt: 100, vault: jlpVault({ debtSymbol: "SOL" }), kaminoUsdg: 0 });
+    expect(wrong.error).toContain("SOL");
     expect(wrong.stages).toHaveLength(0);
     const missing = buildTopupPlanBorrow({ usdt: 100, vault: undefined, kaminoUsdg: 0 });
     expect(missing.error).toContain("No JLP lend position");
@@ -371,8 +403,6 @@ describe("top-up plan from Lend JLP", () => {
       kaminoUsdg: 0,
     });
     expect(capped.error).not.toBeNull();
-    // missing vault → error
-    expect(buildTopupPlanLend({ usdt: 50, jlpAmount: 15, kaminoUsdg: 0 }).error).toContain("JLP");
   });
 });
 

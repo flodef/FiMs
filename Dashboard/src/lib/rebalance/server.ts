@@ -31,6 +31,7 @@ import {
   walletTokenBalance,
   walletTokenBalanceRaw,
   USDG_MINT,
+  USDC_MINT,
   USDT_MINT,
   type TxOutcome,
 } from "./live.js";
@@ -347,19 +348,24 @@ async function buildTopupStage(stage: PlanStage): Promise<BuiltTx> {
   }
 
   if (stage.type === "lend-borrow") {
-    const usdt = Math.min(stage.usdt, TOPUP_MAX_USDT);
-    if (usdt < 1) throw new HttpError(422, "top-up amount must be ≥ 1 USDT");
+    const amount = stage.amount;
+    if (!(amount > 0)) throw new HttpError(422, "borrow amount must be > 0");
     const vaults = await fetchLendVaultPositions();
     const v = vaults.find(x => x.key === stage.key);
     if (!v || v.vaultId !== stage.vaultId || v.positionId !== stage.positionId) {
       throw new HttpError(422, `${stage.key} lend position not found`);
     }
-    if (v.debtSymbol !== "USDT") {
-      throw new HttpError(422, `the ${stage.key} position borrows ${v.debtSymbol}, not USDT`);
+    // the vault's real debt token wins over the client-sent stage metadata
+    if (v.debtSymbol !== stage.debtSymbol || v.debtMint !== stage.debtMint) {
+      throw new HttpError(422, `the ${stage.key} position borrows ${v.debtSymbol}, not ${stage.debtSymbol} — re-plan`);
+    }
+    // a borrow top-up never exceeds the card cap in USD value
+    if (amount * v.debtPriceUsd > TOPUP_MAX_USDT * TOPUP_TRANSFER_CAP) {
+      throw new HttpError(422, `borrow exceeds the ${TOPUP_MAX_USDT} USD top-up limit`);
     }
     // re-check the post-borrow LTV against fresh position data — borrowing
     // raises LTV, so the operate ceiling guard mirrors the withdraw side
-    const debtAfter = v.debt + usdt;
+    const debtAfter = v.debt + amount;
     const ltvAfter =
       v.collateralUsd > 0 && v.debtPriceUsd > 0 ? (debtAfter * v.debtPriceUsd) / v.collateralUsd : Infinity;
     const cap =
@@ -371,25 +377,28 @@ async function buildTopupStage(stage: PlanStage): Promise<BuiltTx> {
     if (!(ltvAfter < cap)) {
       throw new HttpError(
         422,
-        `Borrowing ${usdt.toFixed(2)} USDT would push ${stage.key} LTV to ${(ltvAfter * 100).toFixed(1)}% — too close to liquidation`,
+        `Borrowing ${amount.toFixed(2)} ${v.debtSymbol} would push ${stage.key} LTV to ${(ltvAfter * 100).toFixed(1)}% — too close to liquidation`,
       );
     }
     const built = await buildLendBorrowTx({
       vaultId: v.vaultId,
       positionId: v.positionId,
-      usdtRaw: Math.round(usdt * 1e6),
+      debtRaw: Math.round(amount * 10 ** v.debtDecimals),
+      debtMint: v.debtMint,
     });
     const simulation = await simulateOrFail(built.txB64);
-    return { tx: built.txB64, size: built.size, quote: { usdt }, simulation };
+    return { tx: built.txB64, size: built.size, quote: { amount, symbol: v.debtSymbol }, simulation };
   }
 
   if (stage.type === "spend-transfer") {
-    const usdtBal = await walletTokenBalance(connection, USDT_MINT);
-    const amount = Math.min(Math.min(stage.usdt, TOPUP_MAX_USDT) * TOPUP_TRANSFER_CAP, usdtBal);
-    if (amount <= 0) throw new HttpError(422, "wallet USDT balance too low for transfer");
-    const built = await buildSpendTransferTx(amount, stage.card === "nexo" ? "nexo" : "jupiter");
+    const mint = stage.token === "USDC" ? USDC_MINT : USDT_MINT;
+    const symbol = stage.token === "USDC" ? "USDC" : "USDT";
+    const bal = await walletTokenBalance(connection, mint);
+    const amount = Math.min(Math.min(stage.usdt, TOPUP_MAX_USDT) * TOPUP_TRANSFER_CAP, bal);
+    if (amount <= 0) throw new HttpError(422, `wallet ${symbol} balance too low for transfer`);
+    const built = await buildSpendTransferTx(amount, stage.card === "nexo" ? "nexo" : "jupiter", mint);
     const simulation = await simulateOrFail(built.txB64);
-    return { tx: built.txB64, size: built.size, quote: { usdt: amount }, simulation };
+    return { tx: built.txB64, size: built.size, quote: { amount, symbol }, simulation };
   }
 
   throw new HttpError(422, "unsupported top-up stage");

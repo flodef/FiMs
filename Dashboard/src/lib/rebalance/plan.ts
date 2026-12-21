@@ -1,4 +1,4 @@
-import { DANGER_RATIO, USD_STABLES, type SpendCard } from "../config.js";
+import { DANGER_RATIO, USD_STABLES, usdStable, type SpendCard } from "../config.js";
 
 export type RebalanceKey = "JLP" | "JupSOL";
 
@@ -131,8 +131,11 @@ export type PlanStage =
       key: RebalanceKey;
       vaultId: number;
       positionId: number;
-      /** USDT units to borrow against the position (debt increase) */
-      usdt: number;
+      /** amount to borrow against the position (debt increase), in debt-token units */
+      amount: number;
+      debtSymbol: string;
+      debtMint: string;
+      debtDecimals: number;
       purpose?: StagePurpose;
     }
   | {
@@ -219,8 +222,10 @@ export type PlanStage =
     }
   | {
       type: "spend-transfer";
-      /** USDT to send to the card deposit address */
+      /** USD-stable amount to send to the card deposit address */
       usdt: number;
+      /** stable to send — cards accept USDT or USDC; absent on older saved runs (usdt) */
+      token?: "USDT" | "USDC";
       /** destination card — absent on runs saved before the selector existed (jupiter) */
       card?: SpendCard;
       purpose?: StagePurpose;
@@ -519,15 +524,22 @@ export function buildTopupPlanLend(opts: {
 }
 
 /**
- * Pure top-up plan borrowing USDT directly against a lend position (JLP or
- * JupSOL): operate(borrow) → send to the card deposit address. No collateral
- * withdrawal, no swap — the position keeps its collateral and the debt grows.
- * Borrowing RAISES the LTV, so the same post-op ceiling guard applies.
+ * Pure top-up plan borrowing against a lend position (JLP or JupSOL):
+ * operate(borrow) → send to the card deposit address. No collateral
+ * withdrawal — the position keeps its collateral and the debt grows.
+ * Cards accept USDT and USDC, so vaults borrowing either need no conversion;
+ * any other borrowed stable is swapped to USDC in between (exact sized input
+ * so the worst-case output still covers the target). Borrowing RAISES the
+ * LTV, so the same post-op ceiling guard applies.
  */
 export function buildTopupPlanBorrow(opts: {
+  /** target USD-stable amount the card should receive */
   usdt: number;
-  vault?: RestoreVaultInput;
+  vault?: RestoreVaultInput & { debtMint?: string; debtDecimals?: number };
   kaminoUsdg: number;
+  /** conversion path only: debt-token units to borrow so the swap covers the target */
+  borrowAmount?: number;
+  slippageBps?: number;
   card?: SpendCard;
 }): RebalancePlan {
   const { usdt, vault, kaminoUsdg } = opts;
@@ -541,17 +553,26 @@ export function buildTopupPlanBorrow(opts: {
     plan.error = `No ${key} lend position found`;
     return plan;
   }
-  if (vault.debtSymbol !== "USDT") {
-    plan.error = `The ${key} position borrows ${vault.debtSymbol}, not USDT — direct borrow top-up is only available on USDT vaults`;
+  const sym = vault.debtSymbol ?? "";
+  const direct = sym === "USDT" || sym === "USDC";
+  const stable = usdStable(sym);
+  if (!stable) {
+    plan.error = `The ${key} position borrows ${sym || "an unknown token"} — not a supported USD stable`;
     return plan;
   }
-  const debtAfter = vault.debt + usdt;
+  if (!direct && !(opts.borrowAmount != null && opts.borrowAmount > 0)) {
+    plan.error = "Could not size the borrow amount for the conversion";
+    return plan;
+  }
+  const amount = direct ? usdt : opts.borrowAmount!;
+  // the debt grows by `amount` debt-token units — LTV impact is priced in USD
+  const debtAfter = vault.debt + amount;
   const ltvAfter =
     vault.collateralUsd > 0 && vault.debtPriceUsd > 0
       ? (debtAfter * vault.debtPriceUsd) / vault.collateralUsd
       : Infinity;
   if (ltvAfter >= ltvCeiling(vault)) {
-    plan.error = `Borrowing ${usdt.toFixed(2)} USDT would push ${key} LTV to ${(ltvAfter * 100).toFixed(1)}% — too close to liquidation`;
+    plan.error = `Borrowing ${amount.toFixed(2)} ${sym} would push ${key} LTV to ${(ltvAfter * 100).toFixed(1)}% — too close to liquidation`;
     return plan;
   }
   plan.positions.push({
@@ -561,20 +582,40 @@ export function buildTopupPlanBorrow(opts: {
     ltvBefore: ltvOf(vault, vault.collateralUsd),
     ltvAfter,
     repayUsdt: 0,
-    borrowUsdt: usdt,
+    borrowUsdt: amount * vault.debtPriceUsd,
     debt: vault.debt,
     target: vault.target,
   });
+  const outToken = direct ? (sym as "USDT" | "USDC") : "USDC";
   plan.stages = [
     {
       type: "lend-borrow",
       key: vault.key,
       vaultId: vault.vaultId,
       positionId: vault.positionId,
-      usdt,
+      amount,
+      debtSymbol: sym,
+      debtMint: vault.debtMint ?? stable.mint,
+      debtDecimals: vault.debtDecimals ?? stable.decimals,
       purpose: "topup",
     },
-    { type: "spend-transfer", usdt, card: opts.card ?? "jupiter", purpose: "topup" },
+    ...(direct
+      ? []
+      : ([
+          {
+            type: "swap-mint",
+            inMint: vault.debtMint ?? stable.mint,
+            inSymbol: sym,
+            inDecimals: vault.debtDecimals ?? stable.decimals,
+            outMint: USD_STABLES.USDC.mint,
+            outSymbol: "USDC",
+            outDecimals: USD_STABLES.USDC.decimals,
+            amount,
+            slippageBps: opts.slippageBps,
+            purpose: "topup",
+          },
+        ] as PlanStage[])),
+    { type: "spend-transfer", usdt, token: outToken, card: opts.card ?? "jupiter", purpose: "topup" },
   ];
   return plan;
 }
