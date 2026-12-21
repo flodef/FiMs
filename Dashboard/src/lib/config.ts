@@ -4,9 +4,12 @@ export const WALLET2 = "FiMsyZhiBnpEvucssiCDXgiiK3kwUSmRxmr8keV3nJJF";
 export const KAMINO_MARKET = "47tfyEG9SsdEnUm9cw5kY9BXngQGqu3LBoop9j5uTAv8";
 /** Card deposit addresses — server-side only, never client-supplied. */
 export type SpendCard = "jupiter" | "nexo";
-export const SPEND_CARDS: Record<SpendCard, { label: string; address: string; offCurve: boolean }> = {
-  jupiter: { label: "Jupiter", address: "9eu9NmhU3VRi57oGTyEp1zKZD8ecYrr3jSxA3VxZNvwT", offCurve: true },
-  nexo: { label: "Nexo", address: "5Sq3pLnuEShCCqCvdU2wVEUkUaa3xBhcApzVQmqVyHYG", offCurve: false },
+export const SPEND_CARDS: Record<
+  SpendCard,
+  { label: string; address: string; offCurve: boolean; last4: string; network: string }
+> = {
+  jupiter: { label: "Jupiter", address: "9eu9NmhU3VRi57oGTyEp1zKZD8ecYrr3jSxA3VxZNvwT", offCurve: true, last4: "8453", network: "Visa" },
+  nexo: { label: "Nexo", address: "5Sq3pLnuEShCCqCvdU2wVEUkUaa3xBhcApzVQmqVyHYG", offCurve: false, last4: "1961", network: "Mastercard" },
 };
 /** Jupiter Spend card address — default card */
 export const SPEND_ADDRESS = SPEND_CARDS.jupiter.address;

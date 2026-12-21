@@ -6,7 +6,7 @@ import { slippageBps } from "../lib/slippage";
 import type { PlanStage } from "../lib/rebalance/plan";
 import { Card, CardTitle } from "./ui";
 import { PlanInfo, RunActions, StageList } from "./plan-ui";
-import { api, short } from "./wallet/shared";
+import { api } from "./wallet/shared";
 import { WalletShell } from "./wallet/WalletShell";
 import { useStageRunner } from "./wallet/useStageRunner";
 
@@ -29,7 +29,7 @@ const stageDetail = (s: PlanStage) => {
   }
   if (s.type === "spend-transfer") {
     const card = SPEND_CARDS[s.card ?? "jupiter"];
-    return `send ≈ ${s.usdt.toFixed(2)} ${s.token ?? "USDT"} to ${card.label} ${short(card.address)}`;
+    return `send ≈ ${s.usdt.toFixed(2)} ${s.token ?? "USDT"} to ${card.label} **** ${card.last4} (${card.network})`;
   }
   if (s.type === "swap-mint") return `≈ ${s.amount.toFixed(2)} ${s.inSymbol} → ${s.outSymbol}`;
   if (s.type === "lend-collateral") return `−${Math.abs(s.amount).toFixed(2)} JLP collateral`;
@@ -189,7 +189,7 @@ function Inner({
                 card === c ? "bg-accent text-white" : "text-muted hover:text-ink"
               }`}
             >
-              {SPEND_CARDS[c].label}
+              {SPEND_CARDS[c].label} **** {SPEND_CARDS[c].last4}
             </button>
           ))}
         </div>
