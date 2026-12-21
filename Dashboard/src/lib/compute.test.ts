@@ -69,7 +69,8 @@ describe("computeDashboard vs Strategy sheet 2026-11-06", () => {
   });
 
   test("ltv ratios + liquidation prices", () => {
-    close(c.D9, 1.2926153846153845);
+    // sheet truth: fixture JLP ltv is 0.8402 — the ratio follows the configured target
+    close(c.D9, 0.8402 / LTV_TARGETS.JLP);
     close(c.D11, 3.549535826962123);
     close(c.D12, 1.351090909090909);
     close(c.D14, 92.21509911727605);
