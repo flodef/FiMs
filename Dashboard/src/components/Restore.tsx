@@ -225,21 +225,27 @@ function Inner({
               ))}
             </div>
           )}
+        </div>
+        {/* source on its own row below the amount — short labels only (the
+            direction word lives in the full aria-label): three long "from …"
+            buttons in the amount row overflowed 375px and caused horizontal scroll */}
+        <div className="mt-2 flex flex-wrap items-center gap-2">
           {fixedSource ? (
             <span className="rounded-lg bg-card2 px-3 py-2 text-xs font-medium text-muted">
               {SOURCE_LABEL[direction][fixedSource]}
             </span>
           ) : (
-            <div className="flex rounded-lg border border-line p-0.5" role="group" aria-label="Source">
+            <div className="flex flex-wrap rounded-lg border border-line p-0.5" role="group" aria-label="Source">
               {combos.map(s => (
                 <button
                   key={s}
                   onClick={() => setSource(s)}
+                  aria-label={SOURCE_LABEL[direction][s]}
                   className={`rounded-md px-3 py-1.5 text-xs font-medium ${
                     source === s ? "bg-accent text-white" : "text-muted hover:text-ink"
                   }`}
                 >
-                  {SOURCE_LABEL[direction][s]}
+                  {SOURCE_LABEL[direction][s].replace(/^(from|to) /, "")}
                 </button>
               ))}
             </div>
