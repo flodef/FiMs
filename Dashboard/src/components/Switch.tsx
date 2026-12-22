@@ -1,4 +1,11 @@
-import { IconAlertTriangle, IconArrowLeft, IconCheck, IconChevronRight, IconInfoCircle, IconRefresh } from "@tabler/icons-react";
+import {
+  IconAlertTriangle,
+  IconArrowLeft,
+  IconCheck,
+  IconChevronRight,
+  IconInfoCircle,
+  IconRefresh,
+} from "@tabler/icons-react";
 import { useEffect, useRef, useState } from "react";
 import { fmtNum, fmtPct } from "../lib/format";
 import { switchBreakevenDays, type SwitchCost } from "../lib/rebalance/plan";
@@ -10,8 +17,32 @@ import { WalletShell } from "./wallet/WalletShell";
 import { useStageRunner } from "./wallet/useStageRunner";
 
 const LS_KEY = "fims-switch";
+const WIZARD_LS = "fims-switch-wizard";
 
 type Key = "JLP" | "JupSOL";
+
+interface WizardState {
+  key: Key;
+  vaultId: number;
+  rebalance: boolean;
+}
+
+/** Synchronous restore — the stage runner checks the saved run against runCtx
+ *  once at mount and discards it on mismatch, so the wizard selection (which
+ *  determines the ctx) must be correct from the very first render. */
+function readWizard(): WizardState | null {
+  try {
+    const raw = localStorage.getItem(WIZARD_LS);
+    if (!raw) return null;
+    const w = JSON.parse(raw) as WizardState;
+    if ((w.key === "JLP" || w.key === "JupSOL") && typeof w.vaultId === "number" && w.vaultId > 0) {
+      return { key: w.key, vaultId: w.vaultId, rebalance: w.rebalance !== false };
+    }
+  } catch {
+    /* corrupted — ignore */
+  }
+  return null;
+}
 
 interface SwitchOption {
   vaultId: number;
@@ -81,13 +112,16 @@ function Inner({
   onDone: (totalLamports: number | null) => void;
   onOpenSettings: () => void;
 }) {
-  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [wizard] = useState<WizardState | null>(() => readWizard());
+  const [step, setStep] = useState<1 | 2 | 3>(wizard ? 3 : 1);
   const [opts, setOpts] = useState<Partial<Record<Key, SwitchOptions>>>({});
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState<string | null>(null);
-  const [key, setKey] = useState<Key | null>(null);
-  const [toVault, setToVault] = useState<SwitchOption | null>(null);
-  const [rebalance, setRebalance] = useState(true);
+  const [key, setKey] = useState<Key | null>(wizard?.key ?? null);
+  // vaultId drives the runCtx — correct synchronously even before the options
+  // load; the full option object is derived below once opts arrive
+  const [vaultId, setVaultId] = useState<number | null>(wizard?.vaultId ?? null);
+  const [rebalance, setRebalance] = useState(wizard?.rebalance ?? true);
 
   const load = async () => {
     setLoading(true);
@@ -109,18 +143,47 @@ function Inner({
     return () => clearTimeout(t);
   }, []);
 
-  const keyRef = useRef(key);
+  // the selection is derived, not stored: a restored vault that is no longer a
+  // valid target (switch completed, vault gone) invalidates the whole selection
+  // render-side — effects then simply stop persisting it
+  const resolvedVault = key && vaultId != null ? (opts[key]?.options.find(x => x.vaultId === vaultId) ?? null) : null;
+  const selectionStale = !!(
+    !loading &&
+    key &&
+    vaultId != null &&
+    opts[key] &&
+    (resolvedVault == null || opts[key]?.current?.vaultId === vaultId)
+  );
+  const effKey = selectionStale ? null : key;
+  const effVaultId = selectionStale ? null : vaultId;
+  const toVault = selectionStale ? null : resolvedVault;
+  const effStep: 1 | 2 | 3 = !effKey ? 1 : effVaultId == null && step === 3 ? 2 : step;
+
+  // keep the wizard selection durable — an app update/reload must land the
+  // user back where they were, with the runCtx matching the saved run
+  useEffect(() => {
+    try {
+      if (effKey && effVaultId != null)
+        localStorage.setItem(WIZARD_LS, JSON.stringify({ key: effKey, vaultId: effVaultId, rebalance }));
+      else localStorage.removeItem(WIZARD_LS);
+    } catch {
+      /* storage blocked — session-only wizard */
+    }
+  }, [effKey, effVaultId, rebalance]);
+
+  const keyRef = useRef(effKey);
   const vaultRef = useRef<number | null>(null);
   const rebalanceRef = useRef(rebalance);
   useEffect(() => {
-    keyRef.current = key;
-    vaultRef.current = toVault?.vaultId ?? null;
+    keyRef.current = effKey;
+    vaultRef.current = effVaultId;
     rebalanceRef.current = rebalance;
-  }, [key, toVault, rebalance]);
+  }, [effKey, effVaultId, rebalance]);
 
   const r = useStageRunner({
     lsKey: LS_KEY,
-    runCtx: key && toVault ? `switch:${key}:${toVault.vaultId}:${rebalance ? "reb" : "keep"}` : "switch:none",
+    runCtx:
+      effKey && effVaultId != null ? `switch:${effKey}:${effVaultId}:${rebalance ? "reb" : "keep"}` : "switch:none",
     fetchPlan: async () => {
       if (!keyRef.current || vaultRef.current == null) return null;
       return api({
@@ -137,18 +200,36 @@ function Inner({
 
   // fetch the plan once both choices are made and the user reaches step 3
   useEffect(() => {
-    if (step === 3 && key && toVault && !plan && !r.loadingPlan) void r.loadPlan();
+    if (effStep === 3 && effKey && toVault && !plan && !r.loadingPlan) void r.loadPlan();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step, key, toVault]);
+  }, [effStep, effKey, toVault]);
 
-  const cur = key ? opts[key]?.current : null;
+  const wasUnfinished = useRef(false);
+  useEffect(() => {
+    if (unfinished) {
+      wasUnfinished.current = true;
+      return;
+    }
+    if (wasUnfinished.current && plan && states.length > 0 && states.every(s => s.status === "confirmed")) {
+      wasUnfinished.current = false;
+      // deferred past the commit — resetting synchronously would cascade renders
+      const t = setTimeout(() => {
+        setStep(1);
+        setKey(null);
+        setVaultId(null);
+      }, 0);
+      return () => clearTimeout(t);
+    }
+  }, [unfinished, plan, states]);
+
+  const cur = effKey ? opts[effKey]?.current : null;
   const walletReady = r.connected && !r.wrongWallet && r.canSign;
   const walletMissing = !r.connected || !!r.wrongWallet;
   const canExecute =
     !r.running && walletReady && !!plan && (plan.stages?.length ?? 0) > 0 && !plan.error && !unfinished;
 
   // ---- step 1: pick the collateral ----
-  if (step === 1) {
+  if (effStep === 1) {
     return (
       <div className="space-y-3">
         <Card>
@@ -201,8 +282,8 @@ function Inner({
   }
 
   // ---- step 2: pick the target counterparty ----
-  if (step === 2 && key) {
-    const o = opts[key];
+  if (effStep === 2 && effKey) {
+    const o = opts[effKey];
     const rateCur = cur?.borrowRateBps ?? 0;
     const debtUsd = cur?.debtUsd ?? 0;
     return (
@@ -213,7 +294,8 @@ function Inner({
               <button
                 onClick={() => {
                   setStep(1);
-                  setToVault(null);
+                  setVaultId(null);
+                  setKey(null);
                 }}
                 className="flex items-center gap-0.5 rounded-lg p-1 text-muted hover:bg-card2"
                 aria-label="Back"
@@ -233,7 +315,7 @@ function Inner({
                   key={v.vaultId}
                   disabled={isCurrent}
                   onClick={() => {
-                    setToVault(v);
+                    setVaultId(v.vaultId);
                     setStep(3);
                   }}
                   className={`w-full rounded-lg px-3 py-2 text-left ${
@@ -357,7 +439,7 @@ function Inner({
                 onClick={() => {
                   if (!unfinished) {
                     setStep(2);
-                    setToVault(null);
+                    setVaultId(null);
                     r.discard();
                   }
                 }}
@@ -379,7 +461,7 @@ function Inner({
             </span>
           }
         >
-          Switch {key} {cur ? `${cur.borrowSymbol} → ${toVault?.borrowSymbol}` : ""}
+          Switch {effKey} {cur ? `${cur.borrowSymbol} → ${toVault?.borrowSymbol}` : ""}
         </CardTitle>
         {r.loadingPlan && !plan && <p className="text-xs text-muted">Building the plan…</p>}
         {r.planErr && <p className="text-xs text-danger">{r.planErr}</p>}
@@ -428,11 +510,16 @@ function Inner({
             {toVault.cost && toVault.cost.totalUsd != null && (
               <>
                 <div className="flex justify-between">
-                  <span className="text-muted">{toVault.cost.totalUsd < 0 ? "one-time switch gain" : "one-time switch cost"}</span>
+                  <span className="text-muted">
+                    {toVault.cost.totalUsd < 0 ? "one-time switch gain" : "one-time switch cost"}
+                  </span>
                   <span className={`font-semibold ${toVault.cost.totalUsd < 0 ? "text-ok" : ""}`}>
                     {toVault.cost.totalUsd < 0 ? "−" : ""}${fmtNum(Math.abs(toVault.cost.totalUsd ?? 0), 2)}
                     {toVault.cost.creationSol > 0 && (
-                      <span className="font-normal text-muted"> (incl. {toVault.cost.creationSol.toFixed(4)} SOL rent)</span>
+                      <span className="font-normal text-muted">
+                        {" "}
+                        (incl. {toVault.cost.creationSol.toFixed(4)} SOL rent)
+                      </span>
                     )}
                   </span>
                 </div>

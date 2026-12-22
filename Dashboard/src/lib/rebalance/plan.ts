@@ -1176,7 +1176,18 @@ export function buildSwitchPlan(input: SwitchPlanInput): SwitchPlanResult {
   };
 
   // ---------- SEED mode ----------
-  const seedNeededUsd = debtUsd * SEED_BUFFER;
+  // wallet-aware seeding: debt-token already sitting in the wallet (typically
+  // residue of an interrupted run) substitutes for fresh Kamino seed, capped at
+  // the seed target — this makes re-planning converge from any mid-run state.
+  // Only the portion NOT used as seed stays protected as the sweep baseline;
+  // the rest is seed-cycle money and must flow back to USDG/Kamino.
+  const seedTargetUsd = debtUsd * SEED_BUFFER;
+  const walletOldUsd = (baselines.oldTokenRaw / 10 ** from.debtDecimals) * from.debtPriceUsd;
+  const walletUsedUsd = Math.min(Math.max(0, walletOldUsd), seedTargetUsd);
+  const seedNeededUsd = seedTargetUsd - walletUsedUsd;
+  // raw-units view of the substitution — only for the sweep baseline split
+  const seedTargetRaw = (seedTargetUsd / from.debtPriceUsd) * 10 ** from.debtDecimals;
+  const walletUsedRaw = Math.min(Math.max(0, baselines.oldTokenRaw), seedTargetRaw);
   if (kaminoUsdg >= seedNeededUsd) {
     // default: borrow covers the repaid debt (LTV preserved); with a rebalance
     // target the whole new position (incl. an existing one) goes to target —
@@ -1204,8 +1215,11 @@ export function buildSwitchPlan(input: SwitchPlanInput): SwitchPlanResult {
     if (bUnits * 10 ** to.borrowDecimals > to.borrowable) {
       return fail(`borrow ${bUnits.toFixed(2)} ${to.borrowSymbol} above available liquidity`);
     }
-    const stages: PlanStage[] = [
-      {
+    // sub-dollar seeding is pointless — the 0.3% buffer absorbs the difference
+    const needSeed = seedNeededUsd >= 1;
+    const stages: PlanStage[] = [];
+    if (needSeed) {
+      stages.push({
         type: "kamino-withdraw",
         amountUsdg: seedNeededUsd,
         usdtOut: seedNeededUsd,
@@ -1215,20 +1229,20 @@ export function buildSwitchPlan(input: SwitchPlanInput): SwitchPlanResult {
         fromVaultId: from.vaultId,
         fromPositionId: from.positionId,
         purpose: "switch",
-      },
-    ];
-    if (!isUsdg(from.debtSymbol)) {
-      stages.push({
-        type: "swap-mint",
-        inMint: USD_STABLES.USDG.mint,
-        inSymbol: "USDG",
-        inDecimals: 6,
-        outMint: from.debtMint,
-        outSymbol: from.debtSymbol,
-        outDecimals: from.debtDecimals,
-        amount: seedNeededUsd,
-        purpose: "switch",
       });
+      if (!isUsdg(from.debtSymbol)) {
+        stages.push({
+          type: "swap-mint",
+          inMint: USD_STABLES.USDG.mint,
+          inSymbol: "USDG",
+          inDecimals: 6,
+          outMint: from.debtMint,
+          outSymbol: from.debtSymbol,
+          outDecimals: from.debtDecimals,
+          amount: seedNeededUsd,
+          purpose: "switch",
+        });
+      }
     }
     stages.push({ type: "switch-move", ...move, debtUsd, borrowUsd: bUsd, newLtv, rebalance, purpose: "switch" });
     // sweep proceeds back to USDG / Kamino
@@ -1256,13 +1270,16 @@ export function buildSwitchPlan(input: SwitchPlanInput): SwitchPlanResult {
         outSymbol: "USDG",
         outDecimals: 6,
         amount: debtUsd,
-        baselineRaw: baselines.oldTokenRaw,
+        baselineRaw:
+          Math.max(0, baselines.oldTokenRaw - walletUsedRaw) < 1
+            ? 0
+            : Math.max(0, baselines.oldTokenRaw - walletUsedRaw),
         purpose: "switch",
       });
     }
     stages.push({
       type: "kamino-deposit",
-      amountUsdg: Math.max(0, seedNeededUsd - debtUsd + bUsd),
+      amountUsdg: Math.max(0, seedTargetUsd - debtUsd + bUsd),
       baselineRaw: baselines.usdgRaw,
       purpose: "switch",
     });

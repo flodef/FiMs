@@ -576,7 +576,8 @@ describe("buildRestorePlan", () => {
     ).toContain("Insufficient Jupiter Earn EURC");
     // no balance provided → treated as zero
     expect(
-      buildRestorePlan({ ...base, target: "jupsol", source: "eurc", amount: 60, sourceAmount: 70, sourceUsd: 75 }).error,
+      buildRestorePlan({ ...base, target: "jupsol", source: "eurc", amount: 60, sourceAmount: 70, sourceUsd: 75 })
+        .error,
     ).toContain("Insufficient Jupiter Earn EURC");
     // eurc cannot restore itself
     expect(
@@ -1149,6 +1150,67 @@ describe("buildSwitchPlan", () => {
     const types = r.stages.map(s => s.type);
     // withdraw, swap USDG→USDT, move, sweep old token, deposit — no new-token sweep
     expect(types).toEqual(["kamino-withdraw", "swap-mint", "switch-move", "swap-mint", "kamino-deposit"]);
+  });
+
+  test("wallet residue fully covers the seed: no withdraw/swap, sweep baseline zero", () => {
+    // interrupted-run resume: wallet holds the full seed target in the debt token
+    const r = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 100_000,
+      baselines: { oldTokenRaw: 75_225e6, newTokenRaw: 0, usdgRaw: 0 },
+    });
+    expect(r.error).toBeNull();
+    expect(r.mode).toBe("seed");
+    const types = r.stages.map(s => s.type);
+    // straight to the move — no kamino-withdraw, no USDG→USDT swap
+    expect(types).toEqual(["switch-move", "swap-mint", "swap-mint", "kamino-deposit"]);
+    expect(r.seedNeededUsd).toBe(0);
+    const oldSweep = r.stages.find(s => s.type === "swap-mint" && s.inSymbol === "USDT");
+    if (oldSweep?.type !== "swap-mint") throw new Error("bad");
+    expect(oldSweep.baselineRaw).toBe(0); // residue is seed money — everything flows back
+  });
+
+  test("wallet residue partially covers the seed: smaller withdraw, fair baseline", () => {
+    const r = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 100_000,
+      baselines: { oldTokenRaw: 25_000e6, newTokenRaw: 0, usdgRaw: 0 },
+    });
+    expect(r.error).toBeNull();
+    expect(r.mode).toBe("seed");
+    const types = r.stages.map(s => s.type);
+    expect(types).toEqual(["kamino-withdraw", "swap-mint", "switch-move", "swap-mint", "swap-mint", "kamino-deposit"]);
+    // seed need = 75000*1.003 - 25000 = 50225
+    expect(r.seedNeededUsd).toBeCloseTo(75_000 * 1.003 - 25_000, 3);
+    const wd = r.stages[0];
+    if (wd.type !== "kamino-withdraw") throw new Error("bad");
+    expect(wd.usdtOut).toBeCloseTo(75_000 * 1.003 - 25_000, 3);
+    // partial coverage is entirely consumed as seed — baseline drops to zero
+    const oldSweep = r.stages.find(s => s.type === "swap-mint" && s.inSymbol === "USDT");
+    if (oldSweep?.type !== "swap-mint") throw new Error("bad");
+    expect(oldSweep.baselineRaw).toBe(0);
+    // kamino check uses the reduced need: seed mode even with less kamino than the full target
+    const lean = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 51_000,
+      baselines: { oldTokenRaw: 25_000e6, newTokenRaw: 0, usdgRaw: 0 },
+    });
+    expect(lean.mode).toBe("seed");
+  });
+
+  test("oversized wallet balance: unused portion stays protected as baseline", () => {
+    // 100k USDT sitting in the wallet vs a 75k debt — only the seed target is
+    // cycle money, the rest is the user's and must survive the sweep
+    const r = buildSwitchPlan({
+      ...base,
+      kaminoUsdg: 100_000,
+      baselines: { oldTokenRaw: 100_000e6, newTokenRaw: 0, usdgRaw: 0 },
+    });
+    expect(r.error).toBeNull();
+    expect(r.seedNeededUsd).toBe(0);
+    const oldSweep = r.stages.find(s => s.type === "swap-mint" && s.inSymbol === "USDT");
+    if (oldSweep?.type !== "swap-mint") throw new Error("bad");
+    expect(oldSweep.baselineRaw).toBeCloseTo(100_000e6 - 75_000e6 * 1.003, 0);
   });
 
   test("seed exactly at threshold selects seed mode", () => {
