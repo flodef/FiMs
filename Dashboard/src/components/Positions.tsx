@@ -1,4 +1,4 @@
-import { IconArrowsExchange, IconPencil, IconTrash } from "@tabler/icons-react";
+import { IconArrowsExchange, IconInfoCircle, IconPencil, IconTrash } from "@tabler/icons-react";
 import { useState } from "react";
 import type { CollateralAlert, DashboardResult, ExtraComputation } from "../lib/compute";
 import { fixtureMode } from "../lib/fixture";
@@ -391,11 +391,10 @@ export function Positions({
         <CardTitle>
           <span className="inline-flex items-center gap-1">
             FiMs Diff
-            <Tip label="diff data freshness & meaning">
-              {`live positions − sheet-accounting liabilities. Diffs normally hover near zero: backing prices are reserve-derived, so a large diff almost always means the sheet's IMPORTRANGE'd member data is lagging (up to several days) — not a real surplus. Think twice before restoring a large diff.`}
-              {`
-
-prices updated ${timeAgo(r.priceUpdatedAt, r.fetchedAt)} · positions updated ${timeAgo(r.positionsUpdatedAt, r.fetchedAt)} (at load time)`}
+            <Tip
+              label={`live positions − sheet-accounting liabilities. Diffs normally hover near zero: backing prices are reserve-derived, so a large diff almost always means the sheet's IMPORTRANGE'd member data is lagging (up to several days) — not a real surplus. Think twice before restoring a large diff.\n\nprices updated ${timeAgo(r.priceUpdatedAt, r.fetchedAt)} · positions updated ${timeAgo(r.positionsUpdatedAt, r.fetchedAt)} (at load time)`}
+            >
+              <IconInfoCircle size={13} />
             </Tip>
           </span>
         </CardTitle>
