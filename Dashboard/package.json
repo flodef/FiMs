@@ -1,7 +1,7 @@
 {
   "name": "fims-dashboard",
   "private": true,
-  "version": "1.0.82",
+  "version": "1.0.83",
   "type": "module",
   "engines": {
     "node": "24.x"

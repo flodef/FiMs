@@ -189,6 +189,12 @@ export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
     if (!rows.length) return null;
     return rows.reduce((s, p) => s + p.amount, 0);
   };
+  const debtLabelFor = (collateral: string): string => {
+    const rows = debtRowsFor(collateral);
+    if (!rows.length) return `USDT ${collateral}`;
+    const main = rows.reduce((a, b) => (Math.abs(b.amount) > Math.abs(a.amount) ? b : a));
+    return `${main.token.split(" ")[0]} ${collateral}`;
+  };
   const debtApyFor = (collateral: string): number | null => {
     const rows = debtRowsFor(collateral);
     if (!rows.length) return null;
@@ -283,7 +289,7 @@ export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
       liqThreshold: posField("JLP", "liqThreshold"),
     },
     { row: 10, label: "JLP", ...fromPos("JLP"), kind: "row" },
-    { row: 11, label: "USDT JLP", amount: debtAmountFor("JLP"), apy: debtApyFor("JLP"), kind: "debt" },
+    { row: 11, label: debtLabelFor("JLP"), amount: debtAmountFor("JLP"), apy: debtApyFor("JLP"), kind: "debt" },
     {
       row: 12,
       label: "JupSOL Jupiter",
@@ -295,7 +301,7 @@ export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
       liqThreshold: posField("JupSOL", "liqThreshold"),
     },
     { row: 13, label: "JupSOL", ...fromPos("JupSOL"), kind: "row" },
-    { row: 14, label: "USDT JupSOL", amount: debtAmountFor("JupSOL"), apy: debtApyFor("JupSOL"), kind: "debt" },
+    { row: 14, label: debtLabelFor("JupSOL"), amount: debtAmountFor("JupSOL"), apy: debtApyFor("JupSOL"), kind: "debt" },
   ];
   for (const r of strat) {
     set(`B${r.row}`, r.amount);

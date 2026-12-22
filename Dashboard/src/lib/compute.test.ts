@@ -260,6 +260,19 @@ describe("extra positions", () => {
     expect(debtJupsol).toBeCloseTo(82313.79, 2);
   });
 
+  test("repayUnit follows the live borrow symbol (USDGO after counterparty switch)", () => {
+    const cloned = JSON.parse(JSON.stringify(inputs)) as Inputs;
+    for (const pos of cloned.positions) {
+      if (pos.token === "USDT JLP") pos.token = "USDGO JLP";
+    }
+    const rUsdgo = computeDashboard(cloned, new Date("2026-11-06T12:00:00Z"));
+    const jlp = rUsdgo.collaterals.find(x => x.token === "JLP" && x.id == null)!;
+    expect(jlp.repayUnit).toBe("USDGO");
+    expect(jlp.repayToTarget).not.toBeNull();
+    const debtRow = rUsdgo.strategyRows.find(x => x.kind === "debt" && x.label.endsWith("JLP"));
+    expect(debtRow?.label).toBe("USDGO JLP");
+  });
+
   test("repayToTarget for extras and null cases", () => {
     // extra above target: 50 USDT debt, ltv 0.9 > target 0.82
     const r7 = withExtras([
