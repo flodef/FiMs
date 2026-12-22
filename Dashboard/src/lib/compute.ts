@@ -191,7 +191,15 @@ export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
   };
   const debtLabelFor = (collateral: string): string => {
     const rows = debtRowsFor(collateral);
-    if (!rows.length) return `USDT ${collateral}`;
+    if (!rows.length) {
+      // no debt on this collateral — hint the symbol from any other live
+      // stable-debt row rather than assuming USDT
+      const any = positions.find(p => {
+        const parts = p.token.split(" ");
+        return parts.length === 2 && usdStable(parts[0]) != null;
+      });
+      return `${any ? any.token.split(" ")[0] : "USDT"} ${collateral}`;
+    }
     const main = rows.reduce((a, b) => (Math.abs(b.amount) > Math.abs(a.amount) ? b : a));
     return `${main.token.split(" ")[0]} ${collateral}`;
   };
@@ -331,18 +339,27 @@ export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
 
   // ---- Borrow / Lend D2:I5 ----
   const days = daysInMonthParis(now.getTime());
+  // the middle row is the debt-cost row: it follows the positions instead of
+  // assuming USDT — the dominant stable across the borrow positions labels it
+  // and every stable-debt row feeds it (mid-transition states can hold two
+  // stables at once). Supply rows match the exact first word and exclude debt
+  // rows, so "USDGO JLP" never collides with the "USDG" supply row.
+  const debtRowsBL = strat.filter(r => r.row >= 6 && r.row <= 14 && r.kind === "debt" && (r.amount ?? 0) !== 0);
+  const dominantDebt = debtRowsBL.length
+    ? debtRowsBL.reduce((a, b) => (Math.abs(b.amount ?? 0) > Math.abs(a.amount ?? 0) ? b : a))
+    : null;
+  const debtKey = dominantDebt ? firstWord(dominantDebt.label) : "USDT";
   const lendDefs = [
-    { key: "EURC", label: "EURC", row: 2 },
-    { key: "USDT", label: "USDT", row: 3 },
-    { key: "USDG", label: "USDG", row: 4 },
+    { key: "EURC", label: "EURC", row: 2, scan: (r: (typeof strat)[number]) => r.kind !== "debt" && eq(firstWord(r.label), "EURC") },
+    { key: debtKey, label: debtKey, row: 3, scan: (r: (typeof strat)[number]) => r.kind === "debt" },
+    { key: "USDG", label: "USDG", row: 4, scan: (r: (typeof strat)[number]) => r.kind !== "debt" && eq(firstWord(r.label), "USDG") },
   ];
   const lendRows: BorrowLendRow[] = [];
   for (const d of lendDefs) {
-    const eCands = strat.filter(r => r.row >= 7 && r.row <= 14 && starts(r.label, d.key) && r.apy != null);
+    const rows = strat.filter(r => r.row >= 6 && r.row <= 14 && d.scan(r));
+    const eCands = rows.filter(r => r.apy != null);
     const gainPct = eCands.length ? Math.max(...eCands.map(r => r.apy!)) : 0;
-    const fSum = strat
-      .filter(r => r.row >= 6 && r.row <= 14 && starts(r.label, d.key))
-      .reduce((s, r) => s + (r.amount ?? 0), 0);
+    const fSum = rows.reduce((s, r) => s + (r.amount ?? 0), 0);
     const value = d.key === "EURC" ? Math.min(0, fSum) : fSum;
     const gainDay = (value * gainPct) / 365;
     const valueDay = gainDay * (d.key.startsWith("USD") ? I.I15 : 1);
@@ -552,7 +569,10 @@ export function computeDashboard(inputs: Inputs, now: Date): DashboardResult {
   const F9 = stratAmount("JupSOL") - num(inputs.defi.fimsSol);
   const F13 = (F12 * (lendRows[0].gainPct ?? 0)) / 365;
 
-  const F11 = Math.max(0, (stratAmount("USDT JupSOL") - B15 - B16) / ((stratAmount("JupSOL") * I.I11) / I.I15));
+  const usdJupsolSum = strat
+    .filter(r => r.row >= 7 && r.row <= 22 && sheetMatch("USD* JupSOL*", r.label))
+    .reduce((s, r) => s + (r.amount ?? 0), 0);
+  const F11 = Math.max(0, (usdJupsolSum - B15 - B16) / ((stratAmount("JupSOL") * I.I11) / I.I15));
   const F7 = F14 / I.I8 / 10000;
   const G15 = (F14 / F7) * MULTIPLY_G7;
   for (const [k, v] of Object.entries({ F7, F8: num(inputs.defi.jlpDayAverage), F9, F10, F11, F12, F13, F14, G15 }))
