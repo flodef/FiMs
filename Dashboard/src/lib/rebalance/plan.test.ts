@@ -514,6 +514,97 @@ describe("buildRestorePlan", () => {
     expect(dep.type === "lend-collateral" && dep.key === "JLP" && dep.amount).toBe(10);
   });
 
+  test("jupsol/usd/jlp from eurc → earn withdraw, swap-any, target deposit", () => {
+    const p = buildRestorePlan({
+      ...base,
+      target: "jupsol",
+      source: "eurc",
+      amount: 60,
+      sourceAmount: 70,
+      sourceUsd: 75,
+      earnEurc: 1000,
+    });
+    expect(p.error).toBeNull();
+    expect(p.stages.map(s => s.type)).toEqual(["earn-withdraw", "swap-any", "lend-collateral"]);
+    const w = p.stages[0];
+    expect(w.type === "earn-withdraw" && w.amount).toBe(70);
+    const sw = p.stages[1];
+    expect(sw.type === "swap-any" && sw.inToken).toBe("eurc");
+    expect(sw.type === "swap-any" && sw.outToken).toBe("jupsol");
+
+    const pu = buildRestorePlan({
+      ...base,
+      target: "usd",
+      source: "eurc",
+      amount: 100,
+      sourceAmount: 105,
+      sourceUsd: 112,
+      earnEurc: 1000,
+    });
+    expect(pu.error).toBeNull();
+    expect(pu.stages.map(s => s.type)).toEqual(["earn-withdraw", "swap-any", "kamino-deposit"]);
+    const swu = pu.stages[1];
+    expect(swu.type === "swap-any" && swu.inToken).toBe("eurc");
+    expect(swu.type === "swap-any" && swu.outToken).toBe("usdg");
+
+    const pj = buildRestorePlan({
+      ...base,
+      target: "jlp",
+      source: "eurc",
+      amount: 10,
+      sourceAmount: 38,
+      sourceUsd: 40,
+      earnEurc: 1000,
+    });
+    expect(pj.error).toBeNull();
+    expect(pj.stages.map(s => s.type)).toEqual(["earn-withdraw", "swap-any", "lend-collateral"]);
+    const dep = pj.stages[2];
+    expect(dep.type === "lend-collateral" && dep.key === "JLP" && dep.amount).toBe(10);
+  });
+
+  test("eurc source — insufficient or missing Earn balance rejected, eurc target excluded", () => {
+    expect(
+      buildRestorePlan({
+        ...base,
+        target: "jupsol",
+        source: "eurc",
+        amount: 60,
+        sourceAmount: 700,
+        sourceUsd: 750,
+        earnEurc: 100,
+      }).error,
+    ).toContain("Insufficient Jupiter Earn EURC");
+    // no balance provided → treated as zero
+    expect(
+      buildRestorePlan({ ...base, target: "jupsol", source: "eurc", amount: 60, sourceAmount: 70, sourceUsd: 75 }).error,
+    ).toContain("Insufficient Jupiter Earn EURC");
+    // eurc cannot restore itself
+    expect(
+      buildRestorePlan({
+        ...base,
+        target: "eurc",
+        source: "eurc",
+        amount: 10,
+        sourceAmount: 10,
+        sourceUsd: 10,
+        earnEurc: 1000,
+      }).error,
+    ).not.toBeNull();
+    // sell direction never accepts the eurc source
+    expect(
+      buildRestorePlan({
+        ...base,
+        direction: "sell",
+        target: "jupsol",
+        source: "eurc",
+        amount: 10,
+        sourceAmount: 10,
+        sourceUsd: 10,
+        earnEurc: 1000,
+      }).error,
+    ).not.toBeNull();
+  });
+
   test("invalid combos rejected", () => {
     expect(
       buildRestorePlan({ ...base, target: "usd", source: "kamino", amount: 10, sourceAmount: 10, sourceUsd: 10 }).error,

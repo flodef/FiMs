@@ -49,7 +49,7 @@ export type StagePurpose = "rebalance" | "topup" | "restore" | "switch";
 // ---------- restore (FiMs Diff → target token) ----------
 
 export type RestoreTarget = "jupsol" | "eurc" | "usd" | "jlp";
-export type RestoreSource = "kamino" | "lend";
+export type RestoreSource = "kamino" | "lend" | "eurc";
 
 export const RESTORE_TITLE: Record<RestoreTarget, string> = { jupsol: "JupSOL", eurc: "EURC", usd: "USD", jlp: "JLP" };
 
@@ -663,10 +663,10 @@ export interface RestoreVaultInput {
 export type RestoreDirection = "buy" | "sell";
 
 export const RESTORE_COMBOS: Record<RestoreTarget, RestoreSource[]> = {
-  jupsol: ["kamino", "lend"],
+  jupsol: ["kamino", "lend", "eurc"],
   eurc: ["kamino", "lend"],
-  usd: ["lend"],
-  jlp: ["kamino"],
+  usd: ["lend", "eurc"],
+  jlp: ["kamino", "eurc"],
 };
 
 /** Sell combos: counter-asset for the swap output — kamino = USDG, lend = JLP. */
@@ -754,7 +754,7 @@ export function buildRestorePlan(opts: {
   kaminoUsdg: number;
   /** buy: quoted target units; sell: quoted counter-asset units (display/deposit) */
   estTargetOut?: number;
-  /** sell only: user's Jupiter Earn EURC balance — required for eurc sells */
+  /** user's Jupiter Earn EURC balance — required for eurc sells and eurc-source buys */
   earnEurc?: number;
   /** slippage bps stamped on the swap-any stage (volatile pairs) */
   slippageBps?: number;
@@ -776,7 +776,7 @@ export function buildRestorePlan(opts: {
 
   const combos = direction === "sell" ? RESTORE_SELL_COMBOS : RESTORE_COMBOS;
   if (!combos[target]?.includes(source)) {
-    const side = source === "kamino" ? "Kamino USDG" : "Lend JLP";
+    const side = source === "kamino" ? "Kamino USDG" : source === "eurc" ? "Jupiter Earn EURC" : "Lend JLP";
     return fail(
       direction === "sell"
         ? `Cannot sell ${target.toUpperCase()} to ${side}`
@@ -864,7 +864,7 @@ export function buildRestorePlan(opts: {
   }
 
   const outToken: RestoreToken = target === "usd" ? "usdg" : target;
-  const inToken: RestoreToken = source === "kamino" ? "usdg" : "jlp";
+  const inToken: RestoreToken = source === "kamino" ? "usdg" : source === "eurc" ? "eurc" : "jlp";
 
   // buy the FULL amount — the wallet balance already counts toward the diff,
   // so sizing only the remainder would leave a residual shortfall equal to it
@@ -885,6 +885,13 @@ export function buildRestorePlan(opts: {
         usdgOut: sourceAmount,
         purpose: "restore",
       });
+    } else if (source === "eurc") {
+      if (!Number.isFinite(opts.earnEurc) || (opts.earnEurc ?? 0) + 1e-9 < sourceAmount) {
+        return fail(
+          `Insufficient Jupiter Earn EURC: need ~${sourceAmount.toFixed(2)}, have ${(opts.earnEurc || 0).toFixed(2)}`,
+        );
+      }
+      plan.stages.push({ type: "earn-withdraw", token: "EURC", amount: sourceAmount, purpose: "restore" });
     } else {
       const err = pushVaultWithdraw(plan, jlp, sourceAmount, "JLP");
       if (err) return fail(err);

@@ -35,7 +35,7 @@ const isStage = (s: unknown): s is PlanStage => {
 };
 
 const RESTORE_TARGETS = new Set(["jupsol", "eurc", "usd", "jlp"]);
-const RESTORE_SOURCES = new Set(["kamino", "lend"]);
+const RESTORE_SOURCES = new Set(["kamino", "lend", "eurc"]);
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== "POST") return sendJson(res, 405, { error: "POST only" });

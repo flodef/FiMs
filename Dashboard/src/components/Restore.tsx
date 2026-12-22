@@ -3,7 +3,9 @@ import { useEffect, useRef, useState } from "react";
 import { fmtNum, fmtPct } from "../lib/format";
 import { slippageBps } from "../lib/slippage";
 import {
+  RESTORE_COMBOS,
   RESTORE_MAX_USD,
+  RESTORE_SELL_COMBOS,
   RESTORE_STALE_DIFF_WARN,
   RESTORE_TITLE,
   RESTORE_TOKENS,
@@ -22,8 +24,8 @@ import { useKaminoAdjustments } from "../hooks/useKaminoAdjustments";
 const LS_KEY = "fims-restore";
 
 const SOURCE_LABEL: Record<RestoreDirection, Record<RestoreSource, string>> = {
-  buy: { kamino: "from Kamino USDG", lend: "from Lend JLP" },
-  sell: { kamino: "to Kamino USD", lend: "to Lend JLP" },
+  buy: { kamino: "from Kamino USDG", lend: "from Lend JLP", eurc: "from Earn EURC" },
+  sell: { kamino: "to Kamino USD", lend: "to Lend JLP", eurc: "to Earn EURC" },
 };
 
 const sanitize = (v: string) => {
@@ -72,12 +74,14 @@ function Inner({
 }) {
   const label = RESTORE_TITLE[target];
   const homeLabel = target === "eurc" ? "earn" : target === "usd" ? "kamino" : "lend";
-  const fixedSource: RestoreSource | null = target === "usd" ? "lend" : target === "jlp" ? "kamino" : null;
   // no choice: the sign of the diff decides — surplus sells, shortfall buys
   const direction: RestoreDirection = diff > 0 ? "sell" : "buy";
-  const [source, setSource] = useState<RestoreSource>(
-    () => fixedSource ?? (direction === "sell" ? "kamino" : usdDiff > 0 ? "kamino" : "lend"),
-  );
+  const combos = (direction === "sell" ? RESTORE_SELL_COMBOS : RESTORE_COMBOS)[target] ?? [];
+  const fixedSource: RestoreSource | null = combos.length === 1 ? combos[0] : null;
+  const [source, setSource] = useState<RestoreSource>(() => {
+    const preferred = direction === "sell" ? "kamino" : usdDiff > 0 ? "kamino" : "lend";
+    return fixedSource ?? (combos.includes(preferred) ? preferred : combos[0]);
+  });
   // USD-value cap translated into token units (0.5% margin for price drift); no
   // clamp when the price is unknown — the server-side 20k USD cap still applies.
   const maxAmount =
@@ -227,7 +231,7 @@ function Inner({
             </span>
           ) : (
             <div className="flex rounded-lg border border-line p-0.5" role="group" aria-label="Source">
-              {(["kamino", "lend"] as const).map(s => (
+              {combos.map(s => (
                 <button
                   key={s}
                   onClick={() => setSource(s)}

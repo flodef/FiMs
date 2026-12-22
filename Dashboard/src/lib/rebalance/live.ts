@@ -1005,7 +1005,7 @@ export async function getRestorePlan(
   const empty = (error: string): RebalancePlan => ({ positions: [], stages: [], kaminoUsdg: kamino.amount, error });
   const combos = direction === "sell" ? RESTORE_SELL_COMBOS : RESTORE_COMBOS;
   if (!combos[target]?.includes(source)) {
-    const side = source === "kamino" ? "Kamino USDG" : "Lend JLP";
+    const side = source === "kamino" ? "Kamino USDG" : source === "eurc" ? "Jupiter Earn EURC" : "Lend JLP";
     return empty(
       direction === "sell"
         ? `Cannot sell ${target.toUpperCase()} to ${side}`
@@ -1049,13 +1049,32 @@ export async function getRestorePlan(
   }
 
   const targetToken: RestoreToken = target === "usd" ? "usdg" : target;
-  const sourceToken: RestoreToken = source === "kamino" ? "usdg" : "jlp";
+  const sourceToken: RestoreToken = source === "kamino" ? "usdg" : source === "eurc" ? "eurc" : "jlp";
   // buy the FULL diff — the wallet balance is already counted in the diff, so
   // sizing only the remainder would leave a residual shortfall; the deposit
   // stage sweeps the wallet balance into the target as well
   const sized = await sizeSourceForTarget(targetToken, sourceToken, amount, slippageBps).catch(() => null);
   if (!sized) return empty("No swap route for this pair");
-  const sourceUsd = source === "kamino" ? sized.sourceAmount : sized.sourceAmount * (jlp?.supplyPriceUsd ?? 0);
+  // eurc source: USD value for the 20k cap comes from a probe quote into USDG
+  // (no price oracle server-side — quotes are the house conversion source)
+  let eurcUsd: number | null = null;
+  if (source === "eurc") {
+    const probe = await jupQuote(
+      RESTORE_TOKENS.eurc.mint,
+      RESTORE_TOKENS.usdg.mint,
+      Math.max(1, Math.round(sized.sourceAmount * 10 ** RESTORE_TOKENS.eurc.decimals)),
+      "ExactIn",
+    ).catch(() => null);
+    if (!probe || !(probe.outAmount > 0)) return empty("No swap route for this pair");
+    eurcUsd = probe.outAmount / 10 ** RESTORE_TOKENS.usdg.decimals;
+  }
+  const sourceUsd =
+    source === "kamino"
+      ? sized.sourceAmount
+      : source === "eurc"
+        ? (eurcUsd ?? 0)
+        : sized.sourceAmount * (jlp?.supplyPriceUsd ?? 0);
+  const earnEurc = source === "eurc" ? await fetchEarnEurc().catch(() => 0) : undefined;
   return buildRestorePlan({
     target,
     source,
@@ -1066,6 +1085,7 @@ export async function getRestorePlan(
     jupsol,
     kaminoUsdg: kamino.amount,
     estTargetOut: sized.estTargetOut,
+    earnEurc,
     slippageBps: slippageBpsFor(RESTORE_TOKENS[sourceToken].mint, RESTORE_TOKENS[targetToken].mint, slippageBps),
     walletBal,
   });
