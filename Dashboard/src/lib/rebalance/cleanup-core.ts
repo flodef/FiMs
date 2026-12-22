@@ -1,0 +1,147 @@
+/**
+ * Wallet cleanup — pure classification logic (no RPC/IO imports — testable).
+ * See cleanup.ts for the safety model documentation.
+ */
+import { TOKENS, USD_STABLES, WALLET_ROWS } from "../config.js";
+
+/** Jupiter Earn EURC vault token — the fund's main position lives in the wallet
+ *  as jlEURC. Absolutely never sweepable/burnable. */
+export const JL_EURC_MINT = "GcV9tEj62VncGithz4o4N9x6HWXARxuRgEAYk9zahNA8";
+
+/** Sheet-tracked + protocol token mints — never burnable, never swept when
+ *  they are deliberate positions (backing rows). Stable dust IS sweepable. */
+export const TRACKED_MINTS = new Set([...TOKENS.map(t => t.mint), ...WALLET_ROWS.map(r => r.mint)]);
+export const STABLE_MINTS_ALL = new Set(Object.values(USD_STABLES).map(s => s.mint));
+/** Backing positions the user holds deliberately — excluded from sweep offers. */
+export const BACKING_MINTS = new Set(WALLET_ROWS.map(r => r.mint));
+/** Member protocol tokens — never sweepable regardless of balance. */
+export const PROTOCOL_MINTS = new Set(TOKENS.filter(t => ["FSOL", "FiMs", "FLiP"].includes(t.symbol)).map(t => t.mint));
+
+/** known symbols for tracked mints — display fallback before DAS metadata */
+const TRACKED_SYMBOL = new Map<string, string>();
+for (const t of TOKENS) TRACKED_SYMBOL.set(t.mint, t.symbol);
+for (const [sym, s] of Object.entries(USD_STABLES)) if (!TRACKED_SYMBOL.has(s.mint)) TRACKED_SYMBOL.set(s.mint, sym);
+
+export const isJvReceipt = (name: string, symbol: string) =>
+  /jupiter vault/i.test(name) || /^jv\d+$/i.test(symbol.trim());
+
+export interface WalletTokenAccount {
+  account: string;
+  mint: string;
+  decimals: number;
+  amount: number;
+  amountRaw: string;
+  state: string;
+  lamports: number;
+  programId: string;
+}
+
+export type CleanupKind = "sweep" | "empty" | "spam";
+
+export interface CleanupItem {
+  account: string;
+  mint: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  amount: number;
+  amountRaw: string;
+  kind: CleanupKind;
+  /** estimated USD value for sweep items (full-balance quote), else null */
+  usdValue: number | null;
+  rentLamports: number;
+  programId: string;
+}
+
+export interface CleanupScan {
+  items: CleanupItem[];
+  /** frozen / protected non-zero accounts the tool refuses to touch */
+  skipped: { frozen: number; protected: number };
+  error: string | null;
+}
+
+export type MetaLookup = Map<string, { name: string; symbol: string }>;
+
+const displayOf = (a: WalletTokenAccount, meta: MetaLookup): { symbol: string; name: string } => {
+  const m = meta.get(a.mint);
+  const symbol = TRACKED_SYMBOL.get(a.mint) ?? m?.symbol ?? a.mint.slice(0, 6);
+  const name = m?.name ?? TRACKED_SYMBOL.get(a.mint) ?? "";
+  return { symbol: symbol.trim() || a.mint.slice(0, 6), name };
+};
+
+const baseItem = (a: WalletTokenAccount, kind: CleanupKind, meta: MetaLookup): CleanupItem => {
+  const { symbol, name } = displayOf(a, meta);
+  return {
+    account: a.account,
+    mint: a.mint,
+    symbol,
+    name,
+    decimals: a.decimals,
+    amount: a.amount,
+    amountRaw: a.amountRaw,
+    kind,
+    usdValue: null,
+    rentLamports: a.lamports,
+    programId: a.programId,
+  };
+};
+
+/** Pure pre-quote classification — the safety-critical rules.
+ *  Returns the closeable (empty/spam-NFT) items + sweep candidates + skip counts;
+ *  sweep candidates still need the quotability pass to split sweep vs spam. */
+export function classifyAccounts(
+  accounts: WalletTokenAccount[],
+  meta: MetaLookup,
+): {
+  items: CleanupItem[];
+  sweepCandidates: WalletTokenAccount[];
+  frozen: number;
+  protectedCount: number;
+} {
+  let frozen = 0;
+  let protectedCount = 0;
+  const sweepCandidates: WalletTokenAccount[] = [];
+  const items: CleanupItem[] = [];
+
+  for (const a of accounts) {
+    if (a.state === "frozen") {
+      frozen++;
+      continue;
+    }
+    if (a.amount === 0) {
+      items.push({ ...baseItem(a, "empty", meta), amount: 0 });
+      continue;
+    }
+    // non-zero balances
+    if (a.mint === JL_EURC_MINT || PROTOCOL_MINTS.has(a.mint) || BACKING_MINTS.has(a.mint)) {
+      protectedCount++;
+      continue;
+    }
+    const { symbol, name } = displayOf(a, meta);
+    // jupiter vault receipts — never touch (active-position control)
+    if (isJvReceipt(name, symbol)) {
+      protectedCount++;
+      continue;
+    }
+    // NFT-like untracked tokens — never quotable in practice; spam-close path
+    // requires POSITIVE metadata proof it is not a position receipt (fail-closed).
+    if (a.decimals === 0) {
+      const hasMeta = meta.has(a.mint);
+      if (!TRACKED_MINTS.has(a.mint) && !STABLE_MINTS_ALL.has(a.mint) && hasMeta) {
+        items.push(baseItem(a, "spam", meta));
+      } else {
+        protectedCount++;
+      }
+      continue;
+    }
+    sweepCandidates.push(a);
+  }
+  return { items, sweepCandidates, frozen, protectedCount };
+}
+
+/** post-quote split helper — quotable → sweep, unquotable+untracked → spam */
+export function sweepOrSpam(a: WalletTokenAccount, usd: number | null, meta: MetaLookup): CleanupItem | null {
+  if (usd != null) return { ...baseItem(a, "sweep", meta), usdValue: usd };
+  if (!TRACKED_MINTS.has(a.mint) && !STABLE_MINTS_ALL.has(a.mint)) return baseItem(a, "spam", meta);
+  return null; // unquotable but tracked/stable (rare) — simply not offered
+}

@@ -1,6 +1,7 @@
 import { readBody, requireAuth, sendJson, type VercelRequest, type VercelResponse } from "./_lib.js";
 import {
   buildAction,
+  cleanupScanAction,
   planAction,
   restorePlanAction,
   sendAction,
@@ -30,7 +31,8 @@ const isStage = (s: unknown): s is PlanStage => {
     t === "swap-mint" ||
     t === "switch-move" ||
     t === "switch-shift" ||
-    t === "switch-repay"
+    t === "switch-repay" ||
+    t === "close-accounts"
   );
 };
 
@@ -43,6 +45,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const body = readBody(req);
   const action = body.action;
   try {
+    if (action === "cleanup-scan") {
+      return sendJson(res, 200, await cleanupScanAction());
+    }
     if (action === "plan") {
       return sendJson(res, 200, await planAction());
     }

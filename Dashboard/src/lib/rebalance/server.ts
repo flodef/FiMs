@@ -58,6 +58,7 @@ import {
   type RestoreSource,
   type RestoreTarget,
 } from "./plan.js";
+import { buildCloseAccountsTx, cleanupScan } from "./cleanup.js";
 
 const CAP = 1.01;
 const TOPUP_SWAP_CAP = 1.005;
@@ -127,6 +128,9 @@ async function simulateOrFail(tx: string, slippageBps?: number) {
 export async function buildAction(stage: PlanStage): Promise<BuiltTx | BuiltTx[] | { skip: true }> {
   if (stage.purpose === "switch" || stage.type.startsWith("switch-")) {
     return buildSwitchStage(stage);
+  }
+  if (stage.type === "close-accounts") {
+    return buildCloseAccountsStage(stage);
   }
   if (stage.type === "swap-mint") {
     return buildSwapMintStage(stage);
@@ -548,6 +552,21 @@ const USDG_DEC = 6;
 /** Generic mint swap for rebalance debt-token legs (non-switch): ExactIn of the
  *  planned amount capped by the fresh wallet balance — same semantics as the
  *  legacy USDT swap stages. */
+export async function cleanupScanAction() {
+  return cleanupScan();
+}
+
+async function buildCloseAccountsStage(stage: PlanStage): Promise<BuiltTx> {
+  if (stage.type !== "close-accounts") throw new HttpError(422, "unsupported stage");
+  const built = await buildCloseAccountsTx(stage.items);
+  const simulation = await simulateOrFail(built.txB64);
+  return {
+    tx: built.txB64,
+    size: built.size,
+    simulation,
+  };
+}
+
 async function buildSwapMintStage(stage: PlanStage): Promise<BuiltTx> {
   if (stage.type !== "swap-mint") throw new HttpError(422, "unsupported stage");
   const connection = rpc();
@@ -615,7 +634,6 @@ const cached = <T extends number | null>(key: string): { hit: boolean; value: T 
 };
 const storeCache = (key: string, value: number | null) => costCache.set(key, { at: Date.now(), value });
 
-
 /** Stable→stable conversion-cost ratio measured with a live ExactIn probe quote at a
  *  fixed reference size: (in − out) / in. Linear scaling in size is an approximation —
  *  measured impact stays flat across the sizes these positions carry (10k–50k). Negative
@@ -632,7 +650,10 @@ async function conversionCostRatio(inMint: string, outMint: string): Promise<num
     ratio = (q.inAmount - q.outAmount) / q.inAmount;
   } catch (e) {
     // Failures are NOT cached — a transient Jupiter error must not poison 5 minutes of responses.
-    console.warn(`conversion quote ${inMint.slice(0, 8)}→${outMint.slice(0, 8)} failed:`, e instanceof Error ? e.message : e);
+    console.warn(
+      `conversion quote ${inMint.slice(0, 8)}→${outMint.slice(0, 8)} failed:`,
+      e instanceof Error ? e.message : e,
+    );
     ratio = null;
   }
   if (ratio != null) storeCache(key, ratio);

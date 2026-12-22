@@ -235,6 +235,22 @@ export type PlanStage =
       /** destination card — absent on runs saved before the selector existed (jupiter) */
       card?: SpendCard;
       purpose?: StagePurpose;
+    }
+  | {
+      type: "close-accounts";
+      /** burn+close batch — server re-validates every item live before building */
+      items: {
+        account: string;
+        mint: string;
+        /** exact scanned raw balance — burns never exceed/miss it */
+        expectRaw: string;
+        kind: "empty" | "spam";
+      }[];
+      /** display only — number of accounts in the batch */
+      count: number;
+      /** display only — recoverable rent, lamports */
+      rentLamports: number;
+      purpose?: StagePurpose;
     };
 
 export interface RebalancePlan {
@@ -986,11 +1002,7 @@ export interface SwitchCost {
 }
 
 /** Pure assembly of a SwitchCost from its measured parts. */
-export function switchCost(
-  conversionUsd: number | null,
-  creationSol: number,
-  solPriceUsd: number | null,
-): SwitchCost {
+export function switchCost(conversionUsd: number | null, creationSol: number, solPriceUsd: number | null): SwitchCost {
   // No position to create ⇒ zero cost regardless of the SOL price; when either part
   // is unknown the total is unknown too — never render a missing quote as a free switch.
   const creationUsd = creationSol === 0 ? 0 : solPriceUsd != null ? creationSol * solPriceUsd : null;
