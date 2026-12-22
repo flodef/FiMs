@@ -391,53 +391,63 @@ export function Positions({
         </Card>
       ))}
 
-      <Card>
-        <CardTitle>
-          <span className="inline-flex items-center gap-1">
-            FiMs Diff
-            {(r.fetchedAt - (r.priceUpdatedAt ?? 0) > STALE_MS || r.fetchedAt - (r.positionsUpdatedAt ?? 0) > STALE_MS) && (
-              <Tip
-                tone="warn"
-                label={`stale data — prices updated ${timeAgo(r.priceUpdatedAt, r.fetchedAt)}, positions updated ${timeAgo(r.positionsUpdatedAt, r.fetchedAt)} (at load time). Large diffs are probably sheet import lag, not real moves.`}
-              >
-                <IconAlertTriangle size={13} />
-              </Tip>
-            )}
-          </span>
-        </CardTitle>
-        <div className="-mx-1 divide-y divide-line/60">
-          {(
-            [
-              ["JupSOL", r.fims.diff.jupsol, "jupsol"],
-              ["EURC", r.fims.diff.eurc, "eurc"],
-              ["USD", r.fims.diff.usd, "usd"],
-              ...(r.fims.diff.jlp != null ? ([["JLP", r.fims.diff.jlp, "jlp"]] as const) : []),
-            ] as const
-          ).map(([label, v, target]) => (
-            <div key={label} className="flex items-center justify-between gap-2 px-1 py-2">
-              <span className="text-sm">{label}</span>
-              <span className="flex items-baseline gap-2">
-                <span
-                  className={`text-sm font-semibold tabular-nums ${v < 0 ? "text-danger" : v > 0 ? "text-ok" : ""}`}
-                >
-                  {fmtNum(v, 2)}
-                </span>
-                {onRestore && (
-                  <button
-                    onClick={() => onRestore(target)}
-                    disabled={Math.abs(v) < 1e-6}
-                    className="rounded p-0.5 text-muted hover:bg-card2 hover:text-accent disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-muted"
-                    aria-label={`Restore ${label}`}
-                    title={`Restore ${label}`}
+      {(() => {
+        const stale =
+          r.fetchedAt - (r.priceUpdatedAt ?? 0) > STALE_MS || r.fetchedAt - (r.positionsUpdatedAt ?? 0) > STALE_MS;
+        // zero-by-construction: a balanced row carries no information — hide it;
+        // |v| < 0.005 matches what fmtNum(v, 2) rounds down to "0.00"
+        const rows = (
+          [
+            ["JupSOL", r.fims.diff.jupsol, "jupsol"],
+            ["EURC", r.fims.diff.eurc, "eurc"],
+            ["USD", r.fims.diff.usd, "usd"],
+            ...(r.fims.diff.jlp != null ? ([["JLP", r.fims.diff.jlp, "jlp"]] as const) : []),
+          ] as const
+        ).filter(([, v]) => Math.abs(v) >= 0.005);
+        if (rows.length === 0 && !stale) return null;
+        return (
+          <Card>
+            <CardTitle>
+              <span className="inline-flex items-center gap-1">
+                FiMs Diff
+                {stale && (
+                  <Tip
+                    tone="warn"
+                    label={`stale data — prices updated ${timeAgo(r.priceUpdatedAt, r.fetchedAt)}, positions updated ${timeAgo(r.positionsUpdatedAt, r.fetchedAt)} (at load time). Large diffs are probably sheet import lag, not real moves.`}
                   >
-                    <IconArrowsExchange size={16} />
-                  </button>
+                    <IconAlertTriangle size={13} />
+                  </Tip>
                 )}
               </span>
+            </CardTitle>
+            <div className="-mx-1 divide-y divide-line/60">
+              {rows.map(([label, v, target]) => (
+                <div key={label} className="flex items-center justify-between gap-2 px-1 py-2">
+                  <span className="text-sm">{label}</span>
+                  <span className="flex items-baseline gap-2">
+                    <span
+                      className={`text-sm font-semibold tabular-nums ${v < 0 ? "text-danger" : v > 0 ? "text-ok" : ""}`}
+                    >
+                      {fmtNum(v, 2)}
+                    </span>
+                    {onRestore && (
+                      <button
+                        onClick={() => onRestore(target)}
+                        disabled={Math.abs(v) < 1e-6}
+                        className="rounded p-0.5 text-muted hover:bg-card2 hover:text-accent disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-muted"
+                        aria-label={`Restore ${label}`}
+                        title={`Restore ${label}`}
+                      >
+                        <IconArrowsExchange size={16} />
+                      </button>
+                    )}
+                  </span>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
-      </Card>
+          </Card>
+        );
+      })()}
 
       {confirm && (
         <div
