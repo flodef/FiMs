@@ -304,18 +304,23 @@ function Inner({
                   </div>
                   {!isCurrent && v.cost && (
                     <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2 text-[11px]">
-                      <span className={v.cost.totalUsd < 0 ? "font-semibold text-ok" : "text-muted"}>
-                        {v.cost.totalUsd < 0
-                          ? `switch gain ≈ $${fmtNum(Math.abs(v.cost.totalUsd), 2)}`
-                          : `switch cost ≈ $${fmtNum(v.cost.totalUsd, 2)}`}
-                        {v.cost.conversionUsd != null &&
-                          (v.cost.creationSol === 0
-                            ? " (conversion)"
-                            : ` (conversion ${v.cost.conversionUsd >= 0 ? `$${fmtNum(v.cost.conversionUsd, 2)}` : `−$${fmtNum(Math.abs(v.cost.conversionUsd), 2)}`} + creation $${
-                                v.cost.creationUsd != null ? fmtNum(v.cost.creationUsd, 2) : "?"
-                              })`)}
-                      </span>
+                      {v.cost.totalUsd == null ? (
+                        <span className="text-muted italic">switch cost unavailable — no live quote</span>
+                      ) : (
+                        <span className={v.cost.totalUsd < 0 ? "font-semibold text-ok" : "text-muted"}>
+                          {v.cost.totalUsd < 0
+                            ? `switch gain ≈ $${fmtNum(Math.abs(v.cost.totalUsd), 2)}`
+                            : `switch cost ≈ $${fmtNum(v.cost.totalUsd, 2)}`}
+                          {v.cost.conversionUsd != null &&
+                            (v.cost.creationSol === 0
+                              ? " (conversion)"
+                              : ` (conversion ${v.cost.conversionUsd >= 0 ? `$${fmtNum(v.cost.conversionUsd, 2)}` : `−$${fmtNum(Math.abs(v.cost.conversionUsd), 2)}`} + creation $${
+                                  v.cost.creationUsd != null ? fmtNum(v.cost.creationUsd, 2) : "?"
+                                })`)}
+                        </span>
+                      )}
                       {(() => {
+                        if (v.cost.totalUsd == null) return null;
                         if (v.cost.totalUsd <= 0 && gain > 0)
                           return <span className="font-semibold text-ok">profitable immediately</span>;
                         const days = switchBreakevenDays(v.cost.totalUsd, gain);
@@ -420,12 +425,12 @@ function Inner({
                 {fmtPct(cur.ltv, 1)} → {fmtPct(planMode.newLtv, 1)}
               </span>
             </div>
-            {toVault.cost && (
+            {toVault.cost && toVault.cost.totalUsd != null && (
               <>
                 <div className="flex justify-between">
                   <span className="text-muted">{toVault.cost.totalUsd < 0 ? "one-time switch gain" : "one-time switch cost"}</span>
                   <span className={`font-semibold ${toVault.cost.totalUsd < 0 ? "text-ok" : ""}`}>
-                    {toVault.cost.totalUsd < 0 ? "−" : ""}${fmtNum(Math.abs(toVault.cost.totalUsd), 2)}
+                    {toVault.cost.totalUsd < 0 ? "−" : ""}${fmtNum(Math.abs(toVault.cost.totalUsd ?? 0), 2)}
                     {toVault.cost.creationSol > 0 && (
                       <span className="font-normal text-muted"> (incl. {toVault.cost.creationSol.toFixed(4)} SOL rent)</span>
                     )}
@@ -440,7 +445,7 @@ function Inner({
                       <span className={`font-semibold ${gain > 0 ? "text-ok" : "text-warn"}`}>
                         {gain >= 0 ? `$${fmtNum(gain, 0)}/yr` : `−$${fmtNum(Math.abs(gain), 0)}/yr`}
                         {gain > 0 &&
-                          (toVault.cost.totalUsd <= 0
+                          ((toVault.cost.totalUsd ?? 0) <= 0
                             ? " — profitable immediately"
                             : days != null && ` — pays back in ${days < 1 ? "<1" : fmtNum(days, 0)}d`)}
                       </span>

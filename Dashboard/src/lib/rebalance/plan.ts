@@ -967,8 +967,9 @@ export interface SwitchCost {
   creationSol: number;
   /** creationSol valued in USD — null when no SOL price was available */
   creationUsd: number | null;
-  /** best-known one-time total in USD (null components treated as 0) */
-  totalUsd: number;
+  /** one-time total in USD — null when any component is unknown (missing quote),
+   *  so the UI never mistakes an unavailable quote for a free switch */
+  totalUsd: number | null;
 }
 
 /** Pure assembly of a SwitchCost from its measured parts. */
@@ -977,12 +978,14 @@ export function switchCost(
   creationSol: number,
   solPriceUsd: number | null,
 ): SwitchCost {
-  const creationUsd = solPriceUsd != null ? creationSol * solPriceUsd : null;
+  // No position to create ⇒ zero cost regardless of the SOL price; when either part
+  // is unknown the total is unknown too — never render a missing quote as a free switch.
+  const creationUsd = creationSol === 0 ? 0 : solPriceUsd != null ? creationSol * solPriceUsd : null;
   return {
     conversionUsd,
     creationSol,
     creationUsd,
-    totalUsd: (conversionUsd ?? 0) + (creationUsd ?? 0),
+    totalUsd: conversionUsd != null && creationUsd != null ? conversionUsd + creationUsd : null,
   };
 }
 

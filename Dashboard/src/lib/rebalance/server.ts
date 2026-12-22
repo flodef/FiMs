@@ -587,7 +587,6 @@ export interface SwitchOption {
 }
 
 export interface SwitchOptions {
-  costDebug?: string[];
   key: RebalanceKey;
   current: {
     vaultId: number;
@@ -616,8 +615,6 @@ const cached = <T extends number | null>(key: string): { hit: boolean; value: T 
 };
 const storeCache = (key: string, value: number | null) => costCache.set(key, { at: Date.now(), value });
 
-/** TEMP DEBUG — captured quote errors, reset per switch-options call. */
-let costDebugErrors: string[] = [];
 
 /** Stable→stable conversion-cost ratio measured with a live ExactIn probe quote at a
  *  fixed reference size: (in − out) / in. Linear scaling in size is an approximation —
@@ -634,10 +631,11 @@ async function conversionCostRatio(inMint: string, outMint: string): Promise<num
     const q = await jupQuote(inMint, outMint, probe, "ExactIn", 1);
     ratio = (q.inAmount - q.outAmount) / q.inAmount;
   } catch (e) {
-    costDebugErrors.push(`conv ${inMint.slice(0, 6)}→${outMint.slice(0, 6)}: ${e instanceof Error ? e.message : String(e)}`);
+    // Failures are NOT cached — a transient Jupiter error must not poison 5 minutes of responses.
+    console.warn(`conversion quote ${inMint.slice(0, 8)}→${outMint.slice(0, 8)} failed:`, e instanceof Error ? e.message : e);
     ratio = null;
   }
-  storeCache(key, ratio);
+  if (ratio != null) storeCache(key, ratio);
   return ratio;
 }
 
@@ -651,16 +649,15 @@ async function solPriceUsd(): Promise<number | null> {
     const q = await jupQuote(WSOL_MINT, USDC_MINT, 1e9, "ExactIn", 1);
     px = q.outAmount / 1e6;
   } catch (e) {
-    costDebugErrors.push(`solpx: ${e instanceof Error ? e.message : String(e)}`);
+    console.warn("sol price quote failed:", e instanceof Error ? e.message : e);
     px = null;
   }
-  storeCache(key, px);
+  if (px != null) storeCache(key, px);
   return px;
 }
 
 /** Vaults the position of `key` could switch to — same collateral, allowlisted stable. */
 export async function switchOptionsAction(key: RebalanceKey): Promise<SwitchOptions> {
-  costDebugErrors = [];
   const [vaults, positions, allPos, posCached] = await Promise.all([
     fetchLendVaultMeta(),
     fetchLendVaultPositions().catch(() => []),
@@ -730,7 +727,6 @@ export async function switchOptionsAction(key: RebalanceKey): Promise<SwitchOpti
     current,
     options,
     error: cur ? null : `no ${key} borrow position found`,
-    costDebug: costDebugErrors.length ? costDebugErrors : undefined,
   };
 }
 

@@ -1290,11 +1290,20 @@ describe("switchCost", () => {
     const c = switchCost(-55, 0.0137, 140);
     expect(c.totalUsd).toBeCloseTo(-53.082, 2);
   });
-  test("null components are treated as zero in the total but stay null", () => {
-    const c = switchCost(null, 0.0137, null);
+  test("a missing conversion quote makes the total unknown — never a fake zero", () => {
+    const c = switchCost(null, 0.0137, 140);
     expect(c.conversionUsd).toBeNull();
+    expect(c.totalUsd).toBeNull();
+  });
+  test("a missing SOL price makes the total unknown when creation costs rent", () => {
+    const c = switchCost(30, 0.0137, null);
     expect(c.creationUsd).toBeNull();
-    expect(c.totalUsd).toBe(0);
+    expect(c.totalUsd).toBeNull();
+  });
+  test("no creation needed ⇒ SOL price irrelevant, total stays exact", () => {
+    const c = switchCost(30, 0, null);
+    expect(c.creationUsd).toBe(0);
+    expect(c.totalUsd).toBe(30);
   });
 });
 
