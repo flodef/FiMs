@@ -1,4 +1,4 @@
-import { IconArrowsExchange, IconInfoCircle, IconPencil, IconTrash } from "@tabler/icons-react";
+import { IconAlertTriangle, IconArrowsExchange, IconPencil, IconTrash } from "@tabler/icons-react";
 import { useState } from "react";
 import type { CollateralAlert, DashboardResult, ExtraComputation } from "../lib/compute";
 import { fixtureMode } from "../lib/fixture";
@@ -7,6 +7,10 @@ import type { RestoreTarget } from "../lib/rebalance/plan";
 import type { PositionRow as Row } from "../lib/types";
 import { LiquidationsInfo } from "./Liquidations";
 import { Card, CardTitle, LtvGauge, Tip } from "./ui";
+
+/** prices ride a ~10 min sheet cache cycle, positions are live-fetched —
+ *  older than 30 min at load means the data chain is broken or lagging. */
+const STALE_MS = 30 * 60_000;
 
 const firstWord = (t: string) => t.trim().split(/\s+/)[0] ?? t;
 const lastWord = (t: string) => t.trim().split(/\s+/).pop() ?? t;
@@ -391,11 +395,14 @@ export function Positions({
         <CardTitle>
           <span className="inline-flex items-center gap-1">
             FiMs Diff
-            <Tip
-              label={`live positions − sheet-accounting liabilities. Diffs normally hover near zero: backing prices are reserve-derived, so a large diff almost always means the sheet's IMPORTRANGE'd member data is lagging (up to several days) — not a real surplus. Think twice before restoring a large diff.\n\nprices updated ${timeAgo(r.priceUpdatedAt, r.fetchedAt)} · positions updated ${timeAgo(r.positionsUpdatedAt, r.fetchedAt)} (at load time)`}
-            >
-              <IconInfoCircle size={13} />
-            </Tip>
+            {(r.fetchedAt - (r.priceUpdatedAt ?? 0) > STALE_MS || r.fetchedAt - (r.positionsUpdatedAt ?? 0) > STALE_MS) && (
+              <Tip
+                tone="warn"
+                label={`stale data — prices updated ${timeAgo(r.priceUpdatedAt, r.fetchedAt)}, positions updated ${timeAgo(r.positionsUpdatedAt, r.fetchedAt)} (at load time). Large diffs are probably sheet import lag, not real moves.`}
+              >
+                <IconAlertTriangle size={13} />
+              </Tip>
+            )}
           </span>
         </CardTitle>
         <div className="-mx-1 divide-y divide-line/60">
