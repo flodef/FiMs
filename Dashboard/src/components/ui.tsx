@@ -1,5 +1,5 @@
 import { IconAlertTriangle, IconCircleCheck, IconX } from "@tabler/icons-react";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { fmtPct } from "../lib/format";
 import type { StatusLevel } from "../lib/compute";
 
@@ -136,5 +136,69 @@ export function LtvGauge({ ltv, target, liq }: { ltv: number; target: number | n
         <span>{liq != null ? `liq ${fmtPct(liq)}` : ""}</span>
       </div>
     </div>
+  );
+}
+
+/**
+ * Tap/keyboard tooltip — mobile-first: click or Enter/Space toggles, blur/Escape/
+ * outside-tap closes (no focus-open: a tap fires focus then click, which would
+ * cancel out). The trigger is a span with button semantics so it can nest inside
+ * row <button>s; the bubble is absolutely positioned under the trigger.
+ */
+export function Tip({ label, children, tone }: { label: string; children: ReactNode; tone?: "warn" | "info" }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: MouseEvent | TouchEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDoc);
+    document.addEventListener("touchstart", onDoc);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      document.removeEventListener("touchstart", onDoc);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  return (
+    <span ref={ref} className="relative inline-flex shrink-0 items-center">
+      <span
+        role="button"
+        tabIndex={0}
+        aria-label={label}
+        aria-expanded={open}
+        className={`flex cursor-help items-center ${tone === "warn" ? "text-warn" : "text-muted"}`}
+        onClick={e => {
+          e.stopPropagation();
+          setOpen(o => !o);
+        }}
+        onKeyDown={e => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.stopPropagation();
+            e.preventDefault();
+            setOpen(o => !o);
+          }
+        }}
+        onBlur={() => setOpen(false)}
+      >
+        {children}
+      </span>
+      {open && (
+        <span
+          role="tooltip"
+          className="absolute left-0 top-full z-50 mt-1 w-max max-w-[240px] rounded-lg border border-line bg-card px-2.5 py-2 text-left text-[11px] font-normal leading-snug text-ink shadow-lg shadow-black/30 whitespace-pre-line"
+          onClick={e => e.stopPropagation()}
+        >
+          {label}
+        </span>
+      )}
+    </span>
   );
 }

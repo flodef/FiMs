@@ -1,9 +1,9 @@
-import { IconAlertTriangle, IconArrowLeft, IconCheck, IconChevronRight, IconRefresh } from "@tabler/icons-react";
+import { IconAlertTriangle, IconArrowLeft, IconCheck, IconChevronRight, IconInfoCircle, IconRefresh } from "@tabler/icons-react";
 import { useEffect, useRef, useState } from "react";
 import { fmtNum, fmtPct } from "../lib/format";
 import { switchBreakevenDays, type SwitchCost } from "../lib/rebalance/plan";
 import type { PlanStage } from "../lib/rebalance/plan";
-import { Card, CardTitle } from "./ui";
+import { Card, CardTitle, Tip } from "./ui";
 import { PlanInfo, RunActions, StageList } from "./plan-ui";
 import { api } from "./wallet/shared";
 import { WalletShell } from "./wallet/WalletShell";
@@ -243,15 +243,32 @@ function Inner({
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex min-w-0 items-center gap-1.5">
                       <span className="truncate text-sm font-semibold">{v.borrowSymbol}</span>
-                      {v.riskMeta?.inception && (
-                        <span
-                          title={`young stable — inception ${v.riskMeta.inception}`}
-                          aria-label="young stable"
-                          className="shrink-0 text-warn"
-                        >
-                          <IconAlertTriangle size={14} />
-                        </span>
-                      )}
+                      {(() => {
+                        const warnings: string[] = [];
+                        const infos: string[] = [];
+                        if (v.riskMeta?.inception)
+                          warnings.push(
+                            `young stable — inception ${v.riskMeta.inception}, no crisis survived${v.rateStats?.since ? `; rate history ${v.rateStats.since}` : ""}`,
+                          );
+                        if (v.riskMeta?.delegate)
+                          infos.push(
+                            "permanent delegate: issuer can seize tokens (regulatory standard); matters for holding, not for borrowing",
+                          );
+                        if (v.riskMeta?.note) infos.push(v.riskMeta.note);
+                        if (warnings.length)
+                          return (
+                            <Tip tone="warn" label={[...warnings, ...infos].join("\n\n")}>
+                              <IconAlertTriangle size={14} />
+                            </Tip>
+                          );
+                        if (infos.length)
+                          return (
+                            <Tip label={infos.join("\n\n")}>
+                              <IconInfoCircle size={14} />
+                            </Tip>
+                          );
+                        return null;
+                      })()}
                       {isCurrent && (
                         <span className="flex shrink-0 items-center gap-0.5 text-[10px] font-semibold text-accent">
                           <IconCheck size={12} /> current
@@ -292,9 +309,11 @@ function Inner({
                           ? `switch gain ≈ $${fmtNum(Math.abs(v.cost.totalUsd), 2)}`
                           : `switch cost ≈ $${fmtNum(v.cost.totalUsd, 2)}`}
                         {v.cost.conversionUsd != null &&
-                          ` (conversion ${v.cost.conversionUsd >= 0 ? `$${fmtNum(v.cost.conversionUsd, 2)}` : `−$${fmtNum(Math.abs(v.cost.conversionUsd), 2)}`} + creation $${
-                            v.cost.creationUsd != null ? fmtNum(v.cost.creationUsd, 2) : "?"
-                          })`}
+                          (v.cost.creationSol === 0
+                            ? " (conversion)"
+                            : ` (conversion ${v.cost.conversionUsd >= 0 ? `$${fmtNum(v.cost.conversionUsd, 2)}` : `−$${fmtNum(Math.abs(v.cost.conversionUsd), 2)}`} + creation $${
+                                v.cost.creationUsd != null ? fmtNum(v.cost.creationUsd, 2) : "?"
+                              })`)}
                       </span>
                       {(() => {
                         if (v.cost.totalUsd <= 0 && gain > 0)
@@ -311,21 +330,6 @@ function Inner({
                         );
                       })()}
                     </div>
-                  )}
-                  {!isCurrent && v.riskMeta?.inception && (
-                    <div className="mt-0.5 text-[10px] leading-tight text-warn">
-                      young stable — inception {v.riskMeta.inception}, no crisis survived
-                      {v.rateStats?.since ? `; rate history ${v.rateStats.since}` : ""}
-                    </div>
-                  )}
-                  {!isCurrent && v.riskMeta?.delegate && (
-                    <div className="mt-0.5 text-[10px] leading-tight text-muted">
-                      permanent delegate: issuer can seize tokens (regulatory standard — USDG has it too);
-                      matters for holding, not for borrowing
-                    </div>
-                  )}
-                  {!isCurrent && v.riskMeta?.note && (
-                    <div className="mt-0.5 text-[10px] leading-tight text-muted">{v.riskMeta.note}</div>
                   )}
                 </button>
               );
