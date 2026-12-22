@@ -67,6 +67,12 @@ export type RestoreToken = keyof typeof RESTORE_TOKENS;
 /** Hard cap: USD value of the restore source per run. */
 export const RESTORE_MAX_USD = 20_000;
 
+/** |diff| above which a restore is probably driven by stale sheet data rather than a
+ *  real surplus: backing prices are reserve-derived so these diffs sit near zero in a
+ *  consistent system. Only meaningful for the stablecoin-denominated targets — the
+ *  JLP/JupSOL diffs are structurally large or follow other mechanics. */
+export const RESTORE_STALE_DIFF_WARN: Partial<Record<RestoreTarget, number>> = { eurc: 500, usd: 500 };
+
 export type PlanStage =
   | { type: "lend"; ops: LendOp[]; purpose?: StagePurpose }
   | {

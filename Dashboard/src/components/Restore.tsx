@@ -4,6 +4,7 @@ import { fmtNum, fmtPct } from "../lib/format";
 import { slippageBps } from "../lib/slippage";
 import {
   RESTORE_MAX_USD,
+  RESTORE_STALE_DIFF_WARN,
   RESTORE_TITLE,
   RESTORE_TOKENS,
   type PlanStage,
@@ -152,8 +153,22 @@ function Inner({
 
   const overTarget = plan?.positions.filter(p => p.ltvAfter > p.target) ?? [];
 
+  const staleThreshold = RESTORE_STALE_DIFF_WARN[target];
+  const staleSuspect = staleThreshold != null && Math.abs(diff) > staleThreshold;
+
   return (
     <div className="space-y-3">
+      {staleSuspect && (
+        <div className="rounded-xl border border-warn/40 bg-warn/10 px-3 py-2.5 text-[11px] leading-relaxed text-warn">
+          <span className="font-semibold">Unusually large {direction === "sell" ? "surplus" : "shortfall"} — probably stale data.</span>{" "}
+          Backing prices are reserve-derived, so this diff normally sits near zero. A value this large almost always means the
+          sheet&apos;s imported member data is lagging (up to several days), not a real {direction === "sell" ? "surplus" : "shortfall"} —{" "}
+          {direction === "sell"
+            ? "restoring now could sell backing that actually belongs to token holders."
+            : "restoring now could buy with funds the backing may not really have."}{" "}
+          Verify the sheet first or wait for the import to catch up.
+        </div>
+      )}
       {/* amount + counter card */}
       <Card>
         <CardTitle>{direction === "sell" ? `Sell ${label}` : `Amount (${label})`}</CardTitle>
