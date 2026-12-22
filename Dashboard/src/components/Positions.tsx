@@ -1,4 +1,11 @@
-import { IconAlertTriangle, IconArrowsExchange, IconPencil, IconTrash } from "@tabler/icons-react";
+import {
+  IconAlertTriangle,
+  IconArrowsExchange,
+  IconArrowsShuffle,
+  IconPencil,
+  IconPlus,
+  IconTrash,
+} from "@tabler/icons-react";
 import { useState } from "react";
 import type { CollateralAlert, DashboardResult, ExtraComputation } from "../lib/compute";
 import { fixtureMode } from "../lib/fixture";
@@ -227,6 +234,8 @@ export function Positions({
   onChanged,
   onEdit,
   onRestore,
+  onAdd,
+  onSwitch,
 }: {
   r: DashboardResult;
   positions: Row[];
@@ -235,6 +244,8 @@ export function Positions({
   onChanged: () => void;
   onEdit: (entry: ExtraComputation) => void;
   onRestore?: (target: RestoreTarget) => void;
+  onAdd?: () => void;
+  onSwitch?: () => void;
 }) {
   const [confirm, setConfirm] = useState<{ id: number; title: string; summary: string } | null>(null);
 
@@ -342,6 +353,17 @@ export function Positions({
           <CardTitle
             right={
               <span className="flex items-center gap-1">
+                {onSwitch && (
+                  <button
+                    onClick={onSwitch}
+                    disabled={!canEdit}
+                    title={manageHint ?? "Switch counterparty"}
+                    aria-label="Switch counterparty"
+                    className="rounded-lg p-1 text-muted hover:bg-card2 disabled:opacity-40"
+                  >
+                    <IconArrowsShuffle size={15} />
+                  </button>
+                )}
                 <LiquidationsInfo />
               </span>
             }
@@ -390,6 +412,17 @@ export function Positions({
           </div>
         </Card>
       ))}
+
+      {onAdd && (
+        <button
+          onClick={onAdd}
+          disabled={!canEdit}
+          title={manageHint ?? "Add position"}
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-line py-2.5 text-xs font-semibold text-muted hover:bg-card2 hover:text-fg disabled:opacity-40"
+        >
+          <IconPlus size={14} /> Add position
+        </button>
+      )}
 
       {(() => {
         const stale =

@@ -1,12 +1,10 @@
 import {
   IconArrowsExchange,
-  IconArrowsShuffle,
   IconChartLine,
   IconCoin,
   IconCreditCard,
   IconInfoCircle,
   IconLayoutDashboard,
-  IconPlus,
   IconScale,
   IconSettings,
   IconVacuumCleaner,
@@ -268,6 +266,8 @@ export default function App() {
       setRestoreTarget(target);
       setDrawer("restore");
     },
+    onAdd: () => setPosSheet({ open: true, editing: null }),
+    onSwitch: () => setDrawer("switch"),
   };
 
   const headerBtn = "flex items-center gap-1 rounded-lg p-2 text-muted hover:bg-card2";
@@ -306,15 +306,6 @@ export default function App() {
               <IconArrowsExchange size={18} />
             </button>
             <button
-              onClick={() => setPosSheet({ open: true, editing: null })}
-              disabled={!canEditPositions}
-              title={manageHint ?? "Add position"}
-              className={`${headerBtn} disabled:opacity-40`}
-              aria-label="Add position"
-            >
-              <IconPlus size={18} />
-            </button>
-            <button
               onClick={() => setDrawer("rebalance")}
               disabled={!canEditPositions}
               title={manageHint ?? "Rebalance"}
@@ -322,15 +313,6 @@ export default function App() {
               aria-label="Rebalance"
             >
               <IconScale size={18} />
-            </button>
-            <button
-              onClick={() => setDrawer("switch")}
-              disabled={!canEditPositions}
-              title={manageHint ?? "Switch counterparty"}
-              className={`${headerBtn} disabled:opacity-40`}
-              aria-label="Switch counterparty"
-            >
-              <IconArrowsShuffle size={18} />
             </button>
             <button
               onClick={() => setDrawer("topup")}
