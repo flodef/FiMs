@@ -1250,6 +1250,13 @@ export interface SwitchMoveInput {
  * deposit the full collateral + borrow B (LTV preserved). Composition validated
  * by the flashloan spike: the same operate pair executes within account/size caps.
  */
+/** Fluid max-withdraw delivers a few raw units LESS than the position's displayed
+ *  supply — share↔underlying truncation rounds the read up and the withdrawal down.
+ *  An exact deposit of the scanned amount then fails mid-tx with a spurious
+ *  "insufficient funds" (observed: exactly 1 unit short on 1e12). 1000 units is
+ *  ~300× the worst rounding and still invisible dust (≪ 1¢ at any realistic price). */
+const MAX_WITHDRAW_ROUNDING_MARGIN = 1_000;
+
 export async function buildSwitchMoveTx(op: SwitchMoveInput): Promise<LendTxResult> {
   const connection = rpc();
   const close = await getOperateIx({
@@ -1267,7 +1274,7 @@ export async function buildSwitchMoveTx(op: SwitchMoveInput): Promise<LendTxResu
   const open = await getOperateIx({
     vaultId: op.toVaultId,
     positionId: op.toPositionId,
-    colAmount: new BN(Math.round(op.colRaw)),
+    colAmount: new BN(Math.max(0, Math.round(op.colRaw) - MAX_WITHDRAW_ROUNDING_MARGIN)),
     debtAmount: new BN(Math.round(op.borrowRaw)),
     connection,
     signer: WALLET_PUB,
@@ -1311,10 +1318,13 @@ export async function buildSwitchShiftTx(op: SwitchShiftInput): Promise<LendTxRe
     market: "main",
     includeATASetup: true,
   });
+  const depositColRaw = op.closeout
+    ? Math.max(0, Math.round(op.withdrawColRaw) - MAX_WITHDRAW_ROUNDING_MARGIN)
+    : Math.round(op.withdrawColRaw);
   const deposit = await getOperateIx({
     vaultId: op.toVaultId,
     positionId: op.toPositionId,
-    colAmount: new BN(Math.round(op.withdrawColRaw)),
+    colAmount: new BN(depositColRaw),
     debtAmount: new BN(Math.round(op.borrowRaw)),
     connection,
     signer: WALLET_PUB,
