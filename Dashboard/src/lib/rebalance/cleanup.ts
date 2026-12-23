@@ -49,10 +49,7 @@ async function fetchAllTokenAccounts(): Promise<WalletTokenAccount[]> {
   const connection = rpc();
   const out: WalletTokenAccount[] = [];
   for (const programId of [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
-    const res = await connection.getTokenAccountsByOwner(WALLET_PUB, { programId }, {
-      encoding: "jsonParsed",
-      commitment: "confirmed",
-    } as never);
+    const res = await connection.getParsedTokenAccountsByOwner(WALLET_PUB, { programId }, "confirmed");
     for (const a of res.value) {
       const parsed = a.account.data as { parsed?: { info?: any } };
       const info = parsed.parsed?.info;
