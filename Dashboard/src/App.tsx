@@ -8,6 +8,7 @@ import {
   IconScale,
   IconSettings,
   IconWallet,
+  IconWiper,
   IconX,
 } from "@tabler/icons-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
@@ -329,7 +330,7 @@ export default function App() {
               className={`${headerBtn} disabled:opacity-40`}
               aria-label="Cleanup wallet"
             >
-              <span className="text-base leading-none" aria-hidden="true">🧹</span>
+              <IconWiper size={20} />
             </button>
             <button onClick={() => setSettingsOpen(true)} className={headerBtn} aria-label="Settings">
               <IconSettings size={20} />
