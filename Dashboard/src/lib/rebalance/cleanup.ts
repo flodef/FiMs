@@ -28,6 +28,7 @@ import {
   type TransactionInstruction,
 } from "@solana/web3.js";
 import {
+  ACTIVE_MINTS,
   BACKING_MINTS,
   classifyAccounts,
   isJvReceipt,
@@ -204,6 +205,10 @@ export async function buildCloseAccountsTx(inputs: CloseItemInput[]): Promise<{
     // the account's owner program IS the token program (spl or token-2022)
     const programId = (accountInfo as { owner: PublicKey }).owner;
     if (!CLOSE_PROGRAMS.has(programId.toBase58())) continue;
+
+    // operationally-active mints are never closed regardless of kind — their
+    // accounts are constantly reused, closing them is pure rent churn
+    if (ACTIVE_MINTS.has(input.mint)) continue;
 
     const hardProtected =
       input.mint === JL_EURC_MINT ||

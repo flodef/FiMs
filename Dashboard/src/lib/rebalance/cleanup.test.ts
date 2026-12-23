@@ -29,6 +29,33 @@ describe("cleanup classification", () => {
     expect(items[0].kind).toBe("empty");
   });
 
+  test("active tokens (USDG/USDGO/EURC) are entirely out of scope — dust AND empty", () => {
+    const USDG = "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH";
+    const USDGO = "72puLt71H93Z9CzHuBRTwFpL4TG3WZUhnoCC7p8gxigu";
+    const EURC = "HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr";
+    const { items, sweepCandidates, protectedCount } = classifyAccounts(
+      [
+        acct({ mint: USDG, amount: 0.4, amountRaw: "400000" }), // dust — not sweepable
+        acct({ mint: USDGO, amount: 1.2, amountRaw: "1200000" }), // dust — not sweepable
+        acct({ mint: EURC, amount: 0, amountRaw: "0" }), // empty — not closeable
+        acct({ mint: USDG, amount: 0, amountRaw: "0" }), // empty — not closeable
+      ],
+      noMeta,
+    );
+    expect(items).toHaveLength(0);
+    expect(sweepCandidates).toHaveLength(0);
+    expect(protectedCount).toBe(0); // out of scope silently — not "protected valuables"
+  });
+
+  test("other stables stay sweepable — USDT/USDC dust is fair game", () => {
+    const USDT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+    const { sweepCandidates } = classifyAccounts(
+      [acct({ mint: USDT, amount: 2.95, amountRaw: "2950000" }), acct({ mint: USDC, amount: 0.3, amountRaw: "300000" })],
+      noMeta,
+    );
+    expect(sweepCandidates).toHaveLength(2);
+  });
+
   test("frozen accounts are skipped entirely", () => {
     const { items, frozen } = classifyAccounts([acct({ state: "frozen" })], noMeta);
     expect(items).toHaveLength(0);

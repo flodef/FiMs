@@ -17,6 +17,17 @@ export const BACKING_MINTS = new Set(WALLET_ROWS.map(r => r.mint));
 /** Member protocol tokens — never sweepable regardless of balance. */
 export const PROTOCOL_MINTS = new Set(TOKENS.filter(t => ["FSOL", "FiMs", "FLiP"].includes(t.symbol)).map(t => t.mint));
 
+/** Operationally-active tokens — USDG/USDGO/EURC flow through the wallet
+ *  constantly (Kamino cycles, debt operations, conversions). Their accounts
+ *  are reused all the time, so neither their dust nor their empty accounts
+ *  are cleanup candidates — closing them is pure rent churn. Out of scope
+ *  entirely: never classified, never displayed. */
+export const ACTIVE_MINTS = new Set([
+  USD_STABLES.USDG.mint,
+  USD_STABLES.USDGO.mint,
+  "HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr", // EURC
+]);
+
 /** known symbols for tracked mints — display fallback before DAS metadata */
 const TRACKED_SYMBOL = new Map<string, string>();
 for (const t of TOKENS) TRACKED_SYMBOL.set(t.mint, t.symbol);
@@ -104,6 +115,7 @@ export function classifyAccounts(
   const items: CleanupItem[] = [];
 
   for (const a of accounts) {
+    if (ACTIVE_MINTS.has(a.mint)) continue;
     if (a.state === "frozen") {
       frozen++;
       continue;
