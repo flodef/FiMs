@@ -208,7 +208,7 @@ function EntryHead({
             className="rounded p-1 text-muted hover:bg-card2 disabled:opacity-40"
             aria-label="Edit"
           >
-            <IconPencil size={14} />
+            <IconPencil size={16} />
           </button>
           <button
             onClick={() => onRemove(rows)}
@@ -217,7 +217,7 @@ function EntryHead({
             className="rounded p-1 text-muted hover:bg-card2 hover:text-danger disabled:opacity-40"
             aria-label="Remove"
           >
-            <IconTrash size={14} />
+            <IconTrash size={16} />
           </button>
         </div>
       </div>
@@ -353,6 +353,17 @@ export function Positions({
           <CardTitle
             right={
               <span className="flex items-center gap-1">
+                {onAdd && (
+                  <button
+                    onClick={onAdd}
+                    disabled={!canEdit}
+                    title={manageHint ?? "Add position"}
+                    aria-label="Add position"
+                    className="rounded-lg p-1 text-muted hover:bg-card2 disabled:opacity-40"
+                  >
+                    <IconPlus size={18} />
+                  </button>
+                )}
                 {onSwitch && (
                   <button
                     onClick={onSwitch}
@@ -361,7 +372,7 @@ export function Positions({
                     aria-label="Switch counterparty"
                     className="rounded-lg p-1 text-muted hover:bg-card2 disabled:opacity-40"
                   >
-                    <IconArrowsShuffle size={15} />
+                    <IconArrowsShuffle size={18} />
                   </button>
                 )}
                 <LiquidationsInfo />
@@ -413,17 +424,6 @@ export function Positions({
         </Card>
       ))}
 
-      {onAdd && (
-        <button
-          onClick={onAdd}
-          disabled={!canEdit}
-          title={manageHint ?? "Add position"}
-          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-line py-2.5 text-xs font-semibold text-muted hover:bg-card2 hover:text-fg disabled:opacity-40"
-        >
-          <IconPlus size={14} /> Add position
-        </button>
-      )}
-
       {(() => {
         const stale =
           r.fetchedAt - (r.priceUpdatedAt ?? 0) > STALE_MS || r.fetchedAt - (r.positionsUpdatedAt ?? 0) > STALE_MS;
@@ -471,7 +471,7 @@ export function Positions({
                         aria-label={`Restore ${label}`}
                         title={`Restore ${label}`}
                       >
-                        <IconArrowsExchange size={16} />
+                        <IconArrowsExchange size={18} />
                       </button>
                     )}
                   </span>

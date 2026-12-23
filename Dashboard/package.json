@@ -1,7 +1,7 @@
 {
   "name": "fims-dashboard",
   "private": true,
-  "version": "1.0.89",
+  "version": "1.0.90",
   "type": "module",
   "engines": {
     "node": "24.x"
@@ -25,7 +25,7 @@
     "@solana/wallet-adapter-react": "0.15.40",
     "@solana/wallet-standard-wallet-adapter-react": "1.1.8",
     "@solana/web3.js": "1.99.0",
-    "@tabler/icons-react": "3.50.0",
+    "@tabler/icons-react": "3.57.0",
     "bn.js": "5.2.5",
     "bs58": "4.0.1",
     "nodemailer": "10.3.1",

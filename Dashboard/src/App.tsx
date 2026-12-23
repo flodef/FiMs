@@ -7,7 +7,7 @@ import {
   IconLayoutDashboard,
   IconScale,
   IconSettings,
-  IconVacuumCleaner,
+  IconWiper,
   IconWallet,
   IconX,
 } from "@tabler/icons-react";
@@ -51,8 +51,8 @@ const SOURCE_LABELS: Record<SourceName, string> = {
 const TABS: { id: Tab; label: string; icon: typeof IconLayoutDashboard }[] = [
   { id: "overview", label: "Overview", icon: IconLayoutDashboard },
   { id: "positions", label: "Positions", icon: IconWallet },
-  { id: "multiply", label: "Multiply", icon: IconChartLine },
   { id: "prices", label: "Prices", icon: IconCoin },
+  { id: "multiply", label: "Multiply", icon: IconChartLine },
   { id: "convert", label: "Convert", icon: IconArrowsExchange },
 ];
 
@@ -295,7 +295,7 @@ export default function App() {
               aria-label="Prices"
               title="Prices"
             >
-              <IconCoin size={18} />
+              <IconCoin size={20} />
             </button>
             <button
               onClick={() => setDrawer("convert")}
@@ -303,7 +303,7 @@ export default function App() {
               aria-label="Convert"
               title="Convert"
             >
-              <IconArrowsExchange size={18} />
+              <IconArrowsExchange size={20} />
             </button>
             <button
               onClick={() => setDrawer("rebalance")}
@@ -312,7 +312,7 @@ export default function App() {
               className={`${headerBtn} disabled:opacity-40`}
               aria-label="Rebalance"
             >
-              <IconScale size={18} />
+              <IconScale size={20} />
             </button>
             <button
               onClick={() => setDrawer("topup")}
@@ -321,7 +321,7 @@ export default function App() {
               className={`${headerBtn} disabled:opacity-40`}
               aria-label="Top up card"
             >
-              <IconCreditCard size={18} />
+              <IconCreditCard size={20} />
             </button>
             <button
               onClick={() => setDrawer("cleanup")}
@@ -330,10 +330,10 @@ export default function App() {
               className={`${headerBtn} disabled:opacity-40`}
               aria-label="Cleanup wallet"
             >
-              <IconVacuumCleaner size={18} />
+              <IconWiper size={20} />
             </button>
             <button onClick={() => setSettingsOpen(true)} className={headerBtn} aria-label="Settings">
-              <IconSettings size={18} />
+              <IconSettings size={20} />
             </button>
           </div>
         </header>
