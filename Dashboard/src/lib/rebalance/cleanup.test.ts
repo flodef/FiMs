@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { classifyAccounts, JL_EURC_MINT, type MetaLookup, type WalletTokenAccount } from "./cleanup-core";
+import { classifyAccounts, decideSweepItem, JL_EURC_MINT, type MetaLookup, type WalletTokenAccount } from "./cleanup-core";
 
 const SPL = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const acct = (over: Partial<WalletTokenAccount>): WalletTokenAccount => ({
@@ -29,25 +29,44 @@ describe("cleanup classification", () => {
     expect(items[0].kind).toBe("empty");
   });
 
-  test("active tokens (USDG/USDGO/EURC/JLP/JupSOL) are entirely out of scope — dust AND empty", () => {
+  test("active tokens (USDG/USDGO/EURC/JLP/JupSOL): never closable, but dust IS sweepable", () => {
     const USDG = "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH";
     const USDGO = "72puLt71H93Z9CzHuBRTwFpL4TG3WZUhnoCC7p8gxigu";
     const EURC = "HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr";
     const { items, sweepCandidates, protectedCount } = classifyAccounts(
       [
-        acct({ mint: USDG, amount: 0.4, amountRaw: "400000" }), // dust — not sweepable
-        acct({ mint: USDGO, amount: 1.2, amountRaw: "1200000" }), // dust — not sweepable
-        acct({ mint: EURC, amount: 0, amountRaw: "0" }), // empty — not closeable
-        acct({ mint: USDG, amount: 0, amountRaw: "0" }), // empty — not closeable
-        acct({ mint: JLP, amount: 0, amountRaw: "0" }), // empty — not closeable (collateral in use)
-        acct({ mint: JUPSOL, amount: 0, amountRaw: "0", decimals: 9 }), // empty — not closeable
-        acct({ mint: JLP, amount: 0.5, amountRaw: "500000" }), // dust — not sweepable
+        acct({ mint: USDG, amount: 0.4, amountRaw: "400000" }), // dust — sweepable
+        acct({ mint: USDGO, amount: 1.2, amountRaw: "1200000" }), // dust — sweepable
+        acct({ mint: EURC, amount: 0, amountRaw: "0" }), // empty — never closeable
+        acct({ mint: USDG, amount: 0, amountRaw: "0" }), // empty — never closeable
+        acct({ mint: JLP, amount: 0, amountRaw: "0" }), // empty — never closeable (collateral in use)
+        acct({ mint: JUPSOL, amount: 0, amountRaw: "0", decimals: 9 }), // empty — never closeable
+        acct({ mint: JLP, amount: 0.5, amountRaw: "500000" }), // dust — sweepable
+        acct({ mint: JUPSOL, amount: 0.000001, amountRaw: "998", decimals: 9 }), // dust — sweepable
       ],
       noMeta,
     );
-    expect(items).toHaveLength(0);
-    expect(sweepCandidates).toHaveLength(0);
-    expect(protectedCount).toBe(0); // out of scope silently — not "protected valuables"
+    expect(items).toHaveLength(0); // no empty-close offers for active mints
+    expect(sweepCandidates.map(a => a.mint).sort()).toEqual([USDG, USDGO, JLP, JUPSOL].sort());
+    expect(protectedCount).toBe(0);
+  });
+
+  test("backing/active dust cap — small balances sweepable, large positions protected", () => {
+    const ZEC = acct({ mint: ZEC_TRACKED, decimals: 8, amount: 4.24, amountRaw: "424045252" });
+    const JLP_DUST = acct({ mint: JLP, amount: 0.5, amountRaw: "500000" });
+    // large backing position (real wallet: 4.24 ZEC ≈ $2k) — never offered
+    expect(decideSweepItem(ZEC, 2100, noMeta)).toBeNull();
+    // unpriceable backing balance — fail closed, never offered either
+    expect(decideSweepItem(ZEC, null, noMeta)).toBeNull();
+    // and never becomes spam regardless
+    expect(decideSweepItem(ZEC, null, noMeta)?.kind ?? null).toBeNull();
+    // small dust — offered as sweep
+    const dustItem = decideSweepItem(JLP_DUST, 0.42, noMeta);
+    expect(dustItem?.kind).toBe("sweep");
+    expect(dustItem?.usdValue).toBe(0.42);
+    // ordinary tokens are NOT capped — a large USDT reliquat stays sweepable
+    const USDT = acct({ mint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", amount: 39184, amountRaw: "39184000000" });
+    expect(decideSweepItem(USDT, 39184, noMeta)?.kind).toBe("sweep");
   });
 
   test("other stables stay sweepable — USDT/USDC dust is fair game", () => {
@@ -75,13 +94,13 @@ describe("cleanup classification", () => {
     expect(protectedCount).toBe(1);
   });
 
-  test("backing positions are never sweep candidates (tracked ZEC)", () => {
+  test("backing positions flow to sweep candidates — the post-quote dust cap decides", () => {
     const { sweepCandidates, protectedCount } = classifyAccounts(
       [acct({ mint: ZEC_TRACKED, decimals: 8 })],
       noMeta,
     );
-    expect(sweepCandidates).toHaveLength(0);
-    expect(protectedCount).toBe(1);
+    expect(sweepCandidates).toHaveLength(1);
+    expect(protectedCount).toBe(0);
   });
 
   test("protocol tokens (FiMs/FSOL/FLiP) are never sweep candidates", () => {

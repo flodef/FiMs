@@ -35,7 +35,7 @@ import {
   JL_EURC_MINT,
   PROTOCOL_MINTS,
   STABLE_MINTS_ALL,
-  sweepOrSpam,
+  decideSweepItem,
   TRACKED_MINTS,
   type CleanupScan,
   type MetaLookup,
@@ -137,7 +137,7 @@ export async function cleanupScan(): Promise<CleanupScan> {
   });
 
   for (const { a, usd } of quoted) {
-    const item = sweepOrSpam(a, usd, meta);
+    const item = decideSweepItem(a, usd, meta);
     if (item) items.push(item);
   }
 

@@ -12,7 +12,8 @@ export const JL_EURC_MINT = "GcV9tEj62VncGithz4o4N9x6HWXARxuRgEAYk9zahNA8";
  *  they are deliberate positions (backing rows). Stable dust IS sweepable. */
 export const TRACKED_MINTS = new Set([...TOKENS.map(t => t.mint), ...WALLET_ROWS.map(r => r.mint)]);
 export const STABLE_MINTS_ALL = new Set(Object.values(USD_STABLES).map(s => s.mint));
-/** Backing positions the user holds deliberately — excluded from sweep offers. */
+/** Backing positions the user holds deliberately — large balances are protected
+ *  from sweep offers by the dust cap; only their dust is sweepable. */
 export const BACKING_MINTS = new Set(WALLET_ROWS.map(r => r.mint));
 /** Member protocol tokens — never sweepable regardless of balance. */
 export const PROTOCOL_MINTS = new Set(TOKENS.filter(t => ["FSOL", "FiMs", "FLiP"].includes(t.symbol)).map(t => t.mint));
@@ -21,10 +22,10 @@ export const PROTOCOL_MINTS = new Set(TOKENS.filter(t => ["FSOL", "FiMs", "FLiP"
  *  constantly (Kamino cycles, debt operations, conversions) and JLP/JupSOL
  *  are the live collateral assets. All five are also the cleanup conversion
  *  TARGETS — offering to close an account the tool itself converts into
- *  would be incoherent. Their accounts are reused all the time, so neither
- *  their dust nor their empty accounts are cleanup candidates — closing
- *  them is pure rent churn. Out of scope entirely: never classified,
- *  never displayed. */
+ *  would be incoherent. Their accounts are reused all the time, so they
+ *  are never closable — closing them is pure rent churn. Their dust IS
+ *  sweepable like any backing token (the dust cap protects large
+ *  in-flight balances). */
 export const ACTIVE_MINTS = new Set([
   USD_STABLES.USDG.mint,
   USD_STABLES.USDGO.mint,
@@ -127,17 +128,20 @@ export function classifyAccounts(
   const items: CleanupItem[] = [];
 
   for (const a of accounts) {
-    if (ACTIVE_MINTS.has(a.mint)) continue;
     if (a.state === "frozen") {
       frozen++;
       continue;
     }
     if (a.amount === 0) {
-      items.push({ ...baseItem(a, "empty", meta), amount: 0 });
+      // empty accounts are closeable — except operationally-active mints,
+      // whose accounts are constantly reused (closing them is rent churn)
+      if (!ACTIVE_MINTS.has(a.mint)) items.push({ ...baseItem(a, "empty", meta), amount: 0 });
       continue;
     }
-    // non-zero balances
-    if (a.mint === JL_EURC_MINT || PROTOCOL_MINTS.has(a.mint) || BACKING_MINTS.has(a.mint)) {
+    // non-zero balances — jlEURC and protocol tokens are absolutely untouchable;
+    // backing/active mints DO flow into sweep candidates: their dust is
+    // sweepable, the post-quote dust cap protects deliberate positions
+    if (a.mint === JL_EURC_MINT || PROTOCOL_MINTS.has(a.mint)) {
       protectedCount++;
       continue;
     }
@@ -171,4 +175,18 @@ export function sweepOrSpam(a: WalletTokenAccount, usd: number | null, meta: Met
   if (usd != null) return { ...baseItem(a, "sweep", meta), usdValue: usd };
   if (!TRACKED_MINTS.has(a.mint) && !STABLE_MINTS_ALL.has(a.mint)) return baseItem(a, "spam", meta);
   return null; // unquotable but tracked/stable (rare) — simply not offered
+}
+
+/** Backing/active balances above this USD value are never offered as sweeps.
+ *  Deliberate sheet-tracked positions (e.g. the multi-thousand-$ ZEC backing)
+ *  and in-flight operation money sit far above it; genuine dust sits far below. */
+export const BACKING_DUST_CAP_USD = 100;
+
+/** full post-quote decision — the dust cap guards backing/active mints, then
+ *  the regular sweep/spam split applies. Pure & testable. */
+export function decideSweepItem(a: WalletTokenAccount, usd: number | null, meta: MetaLookup): CleanupItem | null {
+  if (BACKING_MINTS.has(a.mint) || ACTIVE_MINTS.has(a.mint)) {
+    if (usd == null || usd > BACKING_DUST_CAP_USD) return null; // deliberate position or unpriceable — fail closed
+  }
+  return sweepOrSpam(a, usd, meta);
 }
