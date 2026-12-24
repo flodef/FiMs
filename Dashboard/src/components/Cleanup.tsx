@@ -10,8 +10,20 @@ import { useStageRunner } from "./wallet/useStageRunner";
 
 const LS_KEY = "fims-cleanup";
 
-type TargetKey = "jupsol" | "jlp" | "eurc" | "usdg";
-const TARGETS: TargetKey[] = ["jupsol", "jlp", "eurc", "usdg"];
+type TargetKey = "jupsol" | "jlp" | "eurc" | "usdg" | "usdgo";
+const TARGETS: TargetKey[] = ["jupsol", "jlp", "eurc", "usdg", "usdgo"];
+
+interface ScanPosition {
+  key: "JLP" | "JupSOL";
+  vaultId: number;
+  positionId: number;
+  debtMint: string;
+  debtSymbol: string;
+  debtDecimals: number;
+  debt: number;
+  collateralUsd: number;
+  supplyPriceUsd: number;
+}
 
 interface ScanItem {
   account: string;
@@ -30,6 +42,8 @@ interface Scan {
   items: ScanItem[];
   skipped: { frozen: number; protected: number };
   error: string | null;
+  positions?: ScanPosition[];
+  targetBalances?: Record<string, number>;
 }
 
 /** sweep conversions are dust-sized — widest slippage the allow-list permits;
@@ -41,11 +55,55 @@ const CLOSE_BATCH = 12;
 
 const fmtSOL = (lamports: number) => (lamports / 1e9).toFixed(4);
 
+/** Deposit destination for the consolidation step — the target token never
+ *  stays in the wallet: USDG supplies Kamino, EURC supplies Jupiter Earn,
+ *  JLP/JupSOL go back as collateral, USDGO repays debt. */
+type DepositDest =
+  | { kind: "kamino" }
+  | { kind: "earn" }
+  | { kind: "collateral"; position: ScanPosition }
+  | { kind: "repay"; position: ScanPosition };
+
+/** collateral position for a deposit — the largest one of that key, any debt
+ *  token (a JLP/USDT position is as valid a destination as a JLP/USDGO one) */
+function collateralDest(positions: ScanPosition[] | undefined, key: "JLP" | "JupSOL"): DepositDest | null {
+  const cands = (positions ?? []).filter(p => p.key === key);
+  if (!cands.length) return null;
+  cands.sort((a, b) => b.collateralUsd - a.collateralUsd);
+  return { kind: "collateral", position: cands[0] };
+}
+
+/** repay position for a debt-token target — the most-indebted one of that key
+ *  whose live debt IS the target token (repaying USDT debt with USDGO is impossible) */
+function repayDest(
+  positions: ScanPosition[] | undefined,
+  key: "JLP" | "JupSOL",
+  debtMint: string,
+): DepositDest | null {
+  const cands = (positions ?? []).filter(p => p.key === key && p.debtMint === debtMint && p.debt > 0);
+  if (!cands.length) return null;
+  cands.sort((a, b) => b.debt - a.debt);
+  return { kind: "repay", position: cands[0] };
+}
+
 const stageDetail = (s: PlanStage) => {
   if (s.type === "swap-mint") return `${s.inSymbol} → ${s.outSymbol}`;
   if (s.type === "close-accounts")
     return `${s.count} account${s.count > 1 ? "s" : ""} · +${fmtSOL(s.rentLamports)} SOL rent`;
+  if (s.type === "kamino-deposit") return `≈ ${fmtNum(s.amountUsdg, 2)} USDG`;
+  if (s.type === "earn-deposit") return `≈ ${fmtNum(s.amount, 2)} EURC`;
+  if (s.type === "lend-collateral" && s.amount > 0) return `+${fmtNum(s.amount, 4)} ${s.key} collateral`;
+  if (s.type === "lend-repay") return `≈ ${fmtNum(s.amount, 2)} ${s.debtSymbol} on ${s.key}`;
   return "";
+};
+
+/** human label for the deposit step — shown in the summary block */
+const depositLabel = (dest: DepositDest, target: TargetKey): string => {
+  const sym = RESTORE_TOKENS[target].symbol;
+  if (dest.kind === "kamino") return `${sym} → Kamino`;
+  if (dest.kind === "earn") return `${sym} → Jupiter Earn`;
+  if (dest.kind === "collateral") return `${sym} → ${dest.position.key} collateral`;
+  return `${sym} → repay ${dest.position.key} debt`;
 };
 
 function Inner({
@@ -59,6 +117,7 @@ function Inner({
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [target, setTarget] = useState<TargetKey>("usdg");
+  const [repayKey, setRepayKey] = useState<"JLP" | "JupSOL">("JLP");
   const [checked, setChecked] = useState<Set<string>>(new Set());
 
   const load = async () => {
@@ -87,6 +146,23 @@ function Inner({
   }, []);
 
   const targetMint = RESTORE_TOKENS[target].mint;
+
+  // deposit destination — Kamino/Jupiter Earn are unconditional infrastructure;
+  // collateral adds and repayments need a live position from the scan
+  const depositDest: DepositDest | null = (() => {
+    if (target === "usdg") return { kind: "kamino" };
+    if (target === "eurc") return { kind: "earn" };
+    if (!scan?.positions) return null;
+    if (target === "jlp") return collateralDest(scan.positions, "JLP");
+    if (target === "jupsol") return collateralDest(scan.positions, "JupSOL");
+    // fall back to the other collateral key when the preferred one has no
+    // USDGO-debt position — the picker is hidden anyway in that case
+    return (
+      repayDest(scan.positions, repayKey, RESTORE_TOKENS.usdgo.mint) ??
+      repayDest(scan.positions, repayKey === "JLP" ? "JupSOL" : "JLP", RESTORE_TOKENS.usdgo.mint)
+    );
+  })();
+
   const toggle = (account: string) =>
     setChecked(prev => {
       const next = new Set(prev);
@@ -116,6 +192,50 @@ function Inner({
         });
       }
     }
+    // consolidation deposit — the target token never stays in the wallet:
+    // pre-existing target dust and freshly swept output are deposited together.
+    // Estimates are deliberately generous — every build caps by the fresh wallet
+    // balance, so a low estimate would just leave dust behind
+    const sweptUsd = scan.items
+      .filter(it => checked.has(it.account) && it.kind === "sweep" && it.mint !== targetMint)
+      .reduce((sum, it) => sum + (it.usdValue ?? 0), 0);
+    const balUnits = scan.targetBalances?.[target] ?? 0;
+    if (depositDest?.kind === "kamino") {
+      const est = balUnits + sweptUsd;
+      if (est > 1e-6) stages.push({ type: "kamino-deposit", amountUsdg: est, purpose: "cleanup" });
+    } else if (depositDest?.kind === "earn") {
+      const est = balUnits + sweptUsd;
+      if (est > 1e-6) stages.push({ type: "earn-deposit", token: "EURC", amount: est });
+    } else if (depositDest?.kind === "collateral") {
+      const pos = depositDest.position;
+      const est = balUnits + (pos.supplyPriceUsd > 0 ? sweptUsd / pos.supplyPriceUsd : 0);
+      if (est > 1e-9) {
+        stages.push({
+          type: "lend-collateral",
+          key: pos.key,
+          vaultId: pos.vaultId,
+          positionId: pos.positionId,
+          amount: est,
+          purpose: "cleanup",
+        });
+      }
+    } else if (depositDest?.kind === "repay") {
+      const pos = depositDest.position;
+      const est = balUnits + sweptUsd;
+      if (est > 1e-6) {
+        stages.push({
+          type: "lend-repay",
+          key: pos.key,
+          vaultId: pos.vaultId,
+          positionId: pos.positionId,
+          amount: est,
+          debtSymbol: pos.debtSymbol,
+          debtMint: pos.debtMint,
+          debtDecimals: pos.debtDecimals,
+          purpose: "cleanup",
+        });
+      }
+    }
     // closes after the sweeps — the target ATA is excluded: converting into it
     // recreates it anyway, closing it first would be pure waste
     const closeItems = scan.items.filter(
@@ -139,7 +259,10 @@ function Inner({
   useEffect(() => {
     buildRef.current = buildStages;
   });
-  const runCtx = useMemo(() => `cleanup:${target}:${[...checked].sort().join(",")}`, [target, checked]);
+  const runCtx = useMemo(
+    () => `cleanup:${target}:${repayKey}:${[...checked].sort().join(",")}`,
+    [target, repayKey, checked],
+  );
 
   const r = useStageRunner({
     lsKey: LS_KEY,
@@ -170,6 +293,13 @@ function Inner({
       .filter(it => checked.has(it.account) && it.kind !== "sweep")
       .reduce((s2, it) => s2 + it.rentLamports, 0) ?? 0;
   const sweepTotal = sweeps.filter(it => checked.has(it.account)).reduce((s2, it) => s2 + (it.usdValue ?? 0), 0);
+  const targetBal = scan?.targetBalances?.[target] ?? 0;
+  const hasDeposit = !!depositDest && (targetBal > 0 || sweepTotal > 0);
+  const anyTargetBalance = Object.values(scan?.targetBalances ?? {}).some(b => b > 0);
+  // repay positions available for the USDGO target — picker options
+  const repayKeys = (["JLP", "JupSOL"] as const).filter(k =>
+    (scan?.positions ?? []).some(p2 => p2.key === k && p2.debtMint === RESTORE_TOKENS.usdgo.mint && p2.debt > 0),
+  );
 
   const walletReady = r.connected && !r.wrongWallet && r.canSign;
   const walletMissing = !r.connected || !!r.wrongWallet;
@@ -240,13 +370,13 @@ function Inner({
         {loading && <p className="text-xs text-muted">Scanning wallet accounts…</p>}
         {loadErr && <p className="text-xs text-danger">{loadErr}</p>}
 
-        {scan && scan.items.length === 0 && (
+        {scan && scan.items.length === 0 && !hasDeposit && (
           <p className="flex items-center gap-1.5 text-xs text-ok">
             <IconCheck size={14} /> Wallet is clean — no dust, no empty accounts, no spam.
           </p>
         )}
 
-        {scan && sweeps.length > 0 && (
+        {scan && (sweeps.length > 0 || anyTargetBalance) && (
           <>
             <div className="mt-2 text-[11px] font-semibold text-muted">Convert dust into</div>
             <div className="mt-1 flex flex-wrap gap-1">
@@ -263,11 +393,45 @@ function Inner({
                 </button>
               ))}
             </div>
-            <div className="mt-2 space-y-1.5">
-              {sweeps.map(it => (
-                <Row key={it.account} it={it} />
-              ))}
-            </div>
+            {target === "usdgo" && repayKeys.length > 1 && (
+              <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-muted">
+                <span>repay debt on</span>
+                {repayKeys.map(k => (
+                  <button
+                    key={k}
+                    disabled={locked}
+                    onClick={() => setRepayKey(k)}
+                    className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold ${
+                      repayKey === k ? "bg-accent text-white" : "bg-card2 text-muted hover:text-fg"
+                    } disabled:opacity-50`}
+                  >
+                    {k}
+                  </button>
+                ))}
+              </div>
+            )}
+            {depositDest && (
+              <div className="mt-1.5 text-[11px] text-muted">
+                then {depositLabel(depositDest, target)}
+              </div>
+            )}
+            {!depositDest && scan.positions && (target === "jlp" || target === "jupsol") && (
+              <div className="mt-1.5 text-[11px] text-warn">
+                no {RESTORE_TOKENS[target].symbol} position — converted dust stays in the wallet
+              </div>
+            )}
+            {!depositDest && scan.positions && target === "usdgo" && (
+              <div className="mt-1.5 text-[11px] text-warn">
+                no USDGO debt position — converted dust stays in the wallet
+              </div>
+            )}
+            {sweeps.length > 0 && (
+              <div className="mt-2 space-y-1.5">
+                {sweeps.map(it => (
+                  <Row key={it.account} it={it} />
+                ))}
+              </div>
+            )}
           </>
         )}
 

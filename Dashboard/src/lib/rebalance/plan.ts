@@ -44,7 +44,7 @@ export interface LendOp {
   deltaUsdt: number;
 }
 
-export type StagePurpose = "rebalance" | "topup" | "restore" | "switch";
+export type StagePurpose = "rebalance" | "topup" | "restore" | "switch" | "cleanup";
 
 // ---------- restore (FiMs Diff → target token) ----------
 
@@ -56,6 +56,7 @@ export const RESTORE_TITLE: Record<RestoreTarget, string> = { jupsol: "JupSOL", 
 /** Token registry for restore swaps — mint + decimals per unit. */
 export const RESTORE_TOKENS = {
   usdg: { mint: "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH", decimals: 6, symbol: "USDG" },
+  usdgo: { mint: "72puLt71H93Z9CzHuBRTwFpL4TG3WZUhnoCC7p8gxigu", decimals: 6, symbol: "USDGO" },
   jlp: { mint: "27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4", decimals: 6, symbol: "JLP" },
   jupsol: { mint: "jupSoLaHXQiZZTSfEWMTRRgpnyFm8f6sZdosWBjx93v", decimals: 9, symbol: "JupSOL" },
   eurc: { mint: "HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr", decimals: 6, symbol: "EURC" },
@@ -130,6 +131,19 @@ export type PlanStage =
       positionId: number;
       /** signed collateral units: >0 deposit, <0 withdraw (Jupiter Lend operate) */
       amount: number;
+      purpose?: StagePurpose;
+    }
+  | {
+      type: "lend-repay";
+      key: RebalanceKey;
+      vaultId: number;
+      positionId: number;
+      /** estimated repay amount in debt-token units — the build repays the
+       *  fresh wallet balance capped by the position debt and this plan cap */
+      amount: number;
+      debtSymbol: string;
+      debtMint: string;
+      debtDecimals: number;
       purpose?: StagePurpose;
     }
   | {

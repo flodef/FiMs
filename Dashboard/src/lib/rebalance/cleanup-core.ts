@@ -77,11 +77,31 @@ export interface CleanupItem {
   programId: string;
 }
 
+export interface CleanupPosition {
+  key: "JLP" | "JupSOL";
+  vaultId: number;
+  positionId: number;
+  debtMint: string;
+  debtSymbol: string;
+  debtDecimals: number;
+  /** current debt, debt-token units */
+  debt: number;
+  collateralUsd: number;
+  supplyPriceUsd: number;
+}
+
 export interface CleanupScan {
   items: CleanupItem[];
   /** frozen / protected non-zero accounts the tool refuses to touch */
   skipped: { frozen: number; protected: number };
   error: string | null;
+  /** live borrow positions — deposit destinations for collateral adds and
+   *  debt repayments. Undefined when the positions fetch failed (deposit
+   *  stages simply become unavailable — the scan itself still works). */
+  positions?: CleanupPosition[];
+  /** wallet balances of the conversion targets, in token units — the deposit
+   *  step consolidates pre-existing target dust along with the swept output */
+  targetBalances?: Record<string, number>;
 }
 
 export type MetaLookup = Map<string, { name: string; symbol: string }>;

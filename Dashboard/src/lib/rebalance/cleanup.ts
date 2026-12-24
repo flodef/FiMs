@@ -37,11 +37,13 @@ import {
   STABLE_MINTS_ALL,
   decideSweepItem,
   TRACKED_MINTS,
+  type CleanupPosition,
   type CleanupScan,
   type MetaLookup,
   type WalletTokenAccount,
 } from "./cleanup-core.js";
-import { jupQuote, rpc, WALLET_PUB } from "./live.js";
+import { RESTORE_TOKENS } from "./plan.js";
+import { fetchLendVaultPositions, jupQuote, rpc, WALLET_PUB } from "./live.js";
 
 const USDC_MINT_LOCAL = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const FETCH_MS = 15_000;
@@ -144,7 +146,32 @@ export async function cleanupScan(): Promise<CleanupScan> {
   // stable display ordering: sweep by value desc, then empty, then spam
   const rank = { sweep: 0, empty: 1, spam: 2 } as const;
   items.sort((x, y) => rank[x.kind] - rank[y.kind] || (y.usdValue ?? 0) - (x.usdValue ?? 0));
-  return { items, skipped: { frozen: pre.frozen, protected: pre.protectedCount }, error: null };
+
+  // deposit destinations — best-effort: positions/balances enrich the cleanup
+  // with the consolidation step, but a fetch failure must not break the scan
+  let positions: CleanupPosition[] | undefined;
+  try {
+    const vaults = await fetchLendVaultPositions();
+    positions = vaults.map(v => ({
+      key: v.key,
+      vaultId: v.vaultId,
+      positionId: v.positionId,
+      debtMint: v.debtMint,
+      debtSymbol: v.debtSymbol,
+      debtDecimals: v.debtDecimals,
+      debt: v.debt,
+      collateralUsd: v.collateralUsd,
+      supplyPriceUsd: v.supplyPriceUsd,
+    }));
+  } catch {
+    positions = undefined;
+  }
+  const targetBalances: Record<string, number> = {};
+  for (const [k, t] of Object.entries(RESTORE_TOKENS)) {
+    targetBalances[k] = accounts.filter(a => a.mint === t.mint).reduce((sum, a) => sum + a.amount, 0);
+  }
+
+  return { items, skipped: { frozen: pre.frozen, protected: pre.protectedCount }, error: null, positions, targetBalances };
 }
 
 // ---------------------------------------------------------------------------

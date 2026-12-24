@@ -7,6 +7,7 @@ import {
   buildKaminoTx,
   buildLendBorrowTx,
   buildLendCollateralTx,
+  buildLendTx,
   buildLendTxFitted,
   buildSpendTransferTx,
   buildSwapTx,
@@ -134,6 +135,12 @@ export async function buildAction(stage: PlanStage): Promise<BuiltTx | BuiltTx[]
   }
   if (stage.type === "swap-mint") {
     return buildSwapMintStage(stage);
+  }
+  if (stage.type === "lend-repay") {
+    return buildLendRepayStage(stage);
+  }
+  if (stage.type === "kamino-deposit" && stage.purpose === "cleanup") {
+    return buildRestoreStage(stage);
   }
   if (
     stage.purpose === "topup" ||
@@ -554,6 +561,41 @@ const USDG_DEC = 6;
  *  legacy USDT swap stages. */
 export async function cleanupScanAction() {
   return cleanupScan();
+}
+
+/** Direct debt repayment with the wallet's debt-token balance — no swap leg.
+ *  Cleanup consolidation path: USDGO dust repays the position the user picked.
+ *  The build re-validates everything live: position identity, debt-token match,
+ *  and the repay amount is the fresh wallet balance capped by plan +5% and the
+ *  position debt +1% (interest accrual headroom). */
+async function buildLendRepayStage(stage: PlanStage): Promise<BuiltTx | BuiltTx[] | { skip: true }> {
+  if (stage.type !== "lend-repay") throw new HttpError(422, "unsupported stage");
+  const connection = rpc();
+  const vaults = await fetchLendVaultPositions();
+  const v = vaults.find(x => x.key === stage.key);
+  if (!v || v.vaultId !== stage.vaultId || v.positionId !== stage.positionId) {
+    throw new HttpError(422, `${stage.key} lend position not found`);
+  }
+  // the live debt token must match the plan's — repaying with the wrong
+  // stable is impossible, and a stale position (post-switch) must fail loudly
+  if (v.debtMint !== stage.debtMint) {
+    throw new HttpError(422, `position debt is ${v.debtSymbol}, not ${stage.debtSymbol}`);
+  }
+  if (!(v.debt > 0)) return { skip: true }; // debt already gone
+  const balRaw = await walletTokenBalanceRaw(connection, stage.debtMint);
+  const capRaw = Math.round(stage.amount * RESTORE_DEPOSIT_CAP * 10 ** stage.debtDecimals);
+  const debtCapRaw = Math.round(v.debt * 1.01 * 10 ** stage.debtDecimals);
+  const repayRaw = Math.min(balRaw, capRaw, debtCapRaw);
+  if (repayRaw <= 0) throw new HttpError(422, `wallet ${stage.debtSymbol} balance too low for repay`);
+  const results = await buildLendTx([
+    { vaultId: v.vaultId, positionId: v.positionId, deltaUsdt: 0, deltaRawUsdt: -repayRaw },
+  ]);
+  const out: BuiltTx[] = [];
+  for (const r of results) {
+    const simulation = await simulateOrFail(r.txB64);
+    out.push({ tx: r.txB64, size: r.size, split: r.split, simulation });
+  }
+  return out.length === 1 ? out[0] : out;
 }
 
 async function buildCloseAccountsStage(stage: PlanStage): Promise<BuiltTx> {

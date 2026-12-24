@@ -25,6 +25,7 @@ const isStage = (s: unknown): s is PlanStage => {
     t === "spend-transfer" ||
     t === "swap-any" ||
     t === "lend-collateral" ||
+    t === "lend-repay" ||
     t === "lend-borrow" ||
     t === "earn-deposit" ||
     t === "earn-withdraw" ||
