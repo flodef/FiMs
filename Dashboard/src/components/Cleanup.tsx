@@ -160,16 +160,16 @@ function Inner({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runCtx, scan]);
 
-  const sweeps = scan?.items.filter(it => it.kind === "sweep") ?? [];
+  // sweep items already denominated in the target mint are hidden — converting
+  // X into X is a no-op, that dust is by definition already consolidated
+  const sweeps = scan?.items.filter(it => it.kind === "sweep" && it.mint !== targetMint) ?? [];
   const empties = scan?.items.filter(it => it.kind === "empty") ?? [];
   const spams = scan?.items.filter(it => it.kind === "spam") ?? [];
   const totalRent =
     scan?.items
       .filter(it => checked.has(it.account) && it.kind !== "sweep")
       .reduce((s2, it) => s2 + it.rentLamports, 0) ?? 0;
-  const sweepTotal = sweeps
-    .filter(it => checked.has(it.account) && it.mint !== targetMint)
-    .reduce((s2, it) => s2 + (it.usdValue ?? 0), 0);
+  const sweepTotal = sweeps.filter(it => checked.has(it.account)).reduce((s2, it) => s2 + (it.usdValue ?? 0), 0);
 
   const walletReady = r.connected && !r.wrongWallet && r.canSign;
   const walletMissing = !r.connected || !!r.wrongWallet;
@@ -212,7 +212,6 @@ function Inner({
             `${it.name && it.name !== it.symbol ? `${it.name} · ` : ""}+${fmtSOL(it.rentLamports)} SOL`}
         </span>
       </span>
-      {it.kind === "sweep" && it.mint === targetMint && <span className="shrink-0 text-[10px] text-muted">target</span>}
     </label>
   );
 
