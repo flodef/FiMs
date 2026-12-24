@@ -31,7 +31,7 @@ import {
   ACTIVE_MINTS,
   BACKING_MINTS,
   classifyAccounts,
-  isJvReceipt,
+  isNftShaped,
   JL_EURC_MINT,
   PROTOCOL_MINTS,
   STABLE_MINTS_ALL,
@@ -225,10 +225,14 @@ export async function buildCloseAccountsTx(inputs: CloseItemInput[]): Promise<{
       if (hardProtected) continue;
       if (rawNow !== 0n) {
         if (rawNow !== BigInt(input.expectRaw)) continue; // balance changed — never burn more/less than reviewed
-        const m = meta.get(input.mint);
         const decimals = Number(parsed.tokenAmount.decimals);
-        if (decimals === 0 && !m) continue; // NFT without metadata proof — fail closed
-        if (m && isJvReceipt(m.name, m.symbol)) continue;
+        // NFT-shaped accounts are never burnable — out of cleanup scope
+        // entirely (this also covers jupiter-vault position receipts, which
+        // are all one-indivisible-unit NFTs)
+        if (isNftShaped({ decimals, amountRaw: rawNow.toString() })) continue;
+        // zero-decimals multi-unit assets still require positive metadata
+        // proof they are not some position receipt — fail closed
+        if (decimals === 0 && !meta.get(input.mint)) continue;
         ixs.push(createBurnInstruction(account, mint, WALLET_PUB, rawNow, [], programId));
       }
     }

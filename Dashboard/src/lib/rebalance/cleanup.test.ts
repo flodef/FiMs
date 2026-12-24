@@ -24,12 +24,12 @@ const noMeta: MetaLookup = new Map();
 
 describe("cleanup classification", () => {
   test("empty accounts are closeable regardless of mint (incl. backing mints)", () => {
-    const { items } = classifyAccounts([acct({ mint: JUPSOL, amount: 0, amountRaw: "0" })], noMeta);
+    const { items } = classifyAccounts([acct({ mint: ZEC_TRACKED, amount: 0, amountRaw: "0", decimals: 8 })], noMeta);
     expect(items).toHaveLength(1);
     expect(items[0].kind).toBe("empty");
   });
 
-  test("active tokens (USDG/USDGO/EURC) are entirely out of scope — dust AND empty", () => {
+  test("active tokens (USDG/USDGO/EURC/JLP/JupSOL) are entirely out of scope — dust AND empty", () => {
     const USDG = "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH";
     const USDGO = "72puLt71H93Z9CzHuBRTwFpL4TG3WZUhnoCC7p8gxigu";
     const EURC = "HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr";
@@ -39,6 +39,9 @@ describe("cleanup classification", () => {
         acct({ mint: USDGO, amount: 1.2, amountRaw: "1200000" }), // dust — not sweepable
         acct({ mint: EURC, amount: 0, amountRaw: "0" }), // empty — not closeable
         acct({ mint: USDG, amount: 0, amountRaw: "0" }), // empty — not closeable
+        acct({ mint: JLP, amount: 0, amountRaw: "0" }), // empty — not closeable (collateral in use)
+        acct({ mint: JUPSOL, amount: 0, amountRaw: "0", decimals: 9 }), // empty — not closeable
+        acct({ mint: JLP, amount: 0.5, amountRaw: "500000" }), // dust — not sweepable
       ],
       noMeta,
     );
@@ -72,13 +75,13 @@ describe("cleanup classification", () => {
     expect(protectedCount).toBe(1);
   });
 
-  test("backing positions (JLP/JupSOL/tracked ZEC) are never sweep candidates", () => {
+  test("backing positions are never sweep candidates (tracked ZEC)", () => {
     const { sweepCandidates, protectedCount } = classifyAccounts(
-      [acct({ mint: JLP }), acct({ mint: JUPSOL }), acct({ mint: ZEC_TRACKED, decimals: 8 })],
+      [acct({ mint: ZEC_TRACKED, decimals: 8 })],
       noMeta,
     );
     expect(sweepCandidates).toHaveLength(0);
-    expect(protectedCount).toBe(3);
+    expect(protectedCount).toBe(1);
   });
 
   test("protocol tokens (FiMs/FSOL/FLiP) are never sweep candidates", () => {
@@ -114,18 +117,23 @@ describe("cleanup classification", () => {
     expect(protectedCount).toBe(2);
   });
 
-  test("NFT without metadata is fail-closed — never a spam candidate", () => {
-    const { items, protectedCount } = classifyAccounts(
-      [acct({ mint: "unknownNft", decimals: 0, amount: 1, amountRaw: "1" })],
-      noMeta, // no metadata resolved — cannot prove it is not a position receipt
+  test("NFTs are never listed — with or without metadata", () => {
+    const meta: MetaLookup = new Map([["spamNft", { name: "CLAIM REWARD NOW", symbol: "SCAM" }]]);
+    const { items, sweepCandidates, protectedCount } = classifyAccounts(
+      [
+        acct({ mint: "unknownNft", decimals: 0, amount: 1, amountRaw: "1" }),
+        acct({ mint: "spamNft", decimals: 0, amount: 1, amountRaw: "1" }),
+      ],
+      meta,
     );
     expect(items).toHaveLength(0);
-    expect(protectedCount).toBe(1);
+    expect(sweepCandidates).toHaveLength(0);
+    expect(protectedCount).toBe(0); // silently out of scope — not valuables either
   });
 
-  test("NFT with positive non-jv metadata IS a spam candidate", () => {
-    const meta: MetaLookup = new Map([["spamNft", { name: "CLAIM REWARD NOW", symbol: "SCAM" }]]);
-    const { items } = classifyAccounts([acct({ mint: "spamNft", decimals: 0, amount: 1, amountRaw: "1" })], meta);
+  test("zero-decimals MULTI-unit tokens are still spam candidates with positive metadata", () => {
+    const meta: MetaLookup = new Map([["spamTok", { name: "CLAIM REWARD NOW", symbol: "SCAM" }]]);
+    const { items } = classifyAccounts([acct({ mint: "spamTok", decimals: 0, amount: 42000, amountRaw: "42000" })], meta);
     expect(items).toHaveLength(1);
     expect(items[0].kind).toBe("spam");
     expect(items[0].symbol).toBe("SCAM");
@@ -148,15 +156,16 @@ describe("cleanup classification", () => {
     const { items, sweepCandidates, frozen, protectedCount } = classifyAccounts(
       [
         acct({ mint: JL_EURC_MINT, amount: 183219 }), // protected
-        acct({ mint: JLP, amount: 0, amountRaw: "0" }), // empty-close
+        acct({ mint: JLP, amount: 0, amountRaw: "0" }), // active — silently out of scope
+        acct({ mint: "pyusdMint", amount: 0, amountRaw: "0" }), // empty-close
         acct({ mint: USDC, amount: 0.34 }), // sweep candidate
-        acct({ mint: "jvMint", decimals: 0 }), // receipt — protected
-        acct({ mint: "spamNft", decimals: 0 }), // spam
+        acct({ mint: "jvMint", decimals: 0, amount: 1, amountRaw: "1" }), // receipt — protected
+        acct({ mint: "spamNft", decimals: 0, amount: 1, amountRaw: "1" }), // NFT — silently out of scope
         acct({ mint: "frozen1", state: "frozen" }), // frozen
       ],
       meta,
     );
-    expect(items.map(i => i.kind).sort()).toEqual(["empty", "spam"]);
+    expect(items.map(i => i.kind)).toEqual(["empty"]);
     expect(sweepCandidates.map(a => a.mint)).toEqual([USDC]);
     expect(frozen).toBe(1);
     expect(protectedCount).toBe(2); // jlEURC + jv receipt

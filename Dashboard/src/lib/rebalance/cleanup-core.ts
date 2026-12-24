@@ -18,15 +18,27 @@ export const BACKING_MINTS = new Set(WALLET_ROWS.map(r => r.mint));
 export const PROTOCOL_MINTS = new Set(TOKENS.filter(t => ["FSOL", "FiMs", "FLiP"].includes(t.symbol)).map(t => t.mint));
 
 /** Operationally-active tokens — USDG/USDGO/EURC flow through the wallet
- *  constantly (Kamino cycles, debt operations, conversions). Their accounts
- *  are reused all the time, so neither their dust nor their empty accounts
- *  are cleanup candidates — closing them is pure rent churn. Out of scope
- *  entirely: never classified, never displayed. */
+ *  constantly (Kamino cycles, debt operations, conversions) and JLP/JupSOL
+ *  are the live collateral assets. All five are also the cleanup conversion
+ *  TARGETS — offering to close an account the tool itself converts into
+ *  would be incoherent. Their accounts are reused all the time, so neither
+ *  their dust nor their empty accounts are cleanup candidates — closing
+ *  them is pure rent churn. Out of scope entirely: never classified,
+ *  never displayed. */
 export const ACTIVE_MINTS = new Set([
   USD_STABLES.USDG.mint,
   USD_STABLES.USDGO.mint,
   "HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr", // EURC
+  "27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4", // JLP
+  "jupSoLaHXQiZZTSfEWMTRRgpnyFm8f6sZdosWBjx93v", // JupSOL
 ]);
+
+/** NFT-shaped accounts (one indivisible unit) are never cleanup candidates.
+ *  NFT spam is not worth treating: modern spam drops are compressed NFTs
+ *  (no token account at all — unburnable by design), and the rare plain
+ *  NFTs that do show up are either position receipts or worthless noise
+ *  the user doesn't want to see. Out of scope entirely, never listed. */
+export const isNftShaped = (a: { decimals: number; amountRaw: string }) => a.decimals === 0 && a.amountRaw === "1";
 
 /** known symbols for tracked mints — display fallback before DAS metadata */
 const TRACKED_SYMBOL = new Map<string, string>();
@@ -135,8 +147,11 @@ export function classifyAccounts(
       protectedCount++;
       continue;
     }
-    // NFT-like untracked tokens — never quotable in practice; spam-close path
-    // requires POSITIVE metadata proof it is not a position receipt (fail-closed).
+    // NFT-shaped accounts — never listed at all (see isNftShaped)
+    if (isNftShaped(a)) continue;
+    // zero-decimals tokens holding more than one unit — never quotable in
+    // practice; the spam-close path still requires POSITIVE metadata proof
+    // the asset is not some position receipt (fail-closed).
     if (a.decimals === 0) {
       const hasMeta = meta.has(a.mint);
       if (!TRACKED_MINTS.has(a.mint) && !STABLE_MINTS_ALL.has(a.mint) && hasMeta) {
