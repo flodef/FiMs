@@ -154,7 +154,9 @@ export default function App() {
     open: false,
     editing: null,
   });
-  const [drawer, setDrawer] = useState<"rebalance" | "topup" | "restore" | "switch" | "cleanup" | "stats" | null>(null);
+  const [drawer, setDrawer] = useState<
+    "rebalance" | "topup" | "restore" | "switch" | "cleanup" | "stats" | "convert" | null
+  >(null);
   const [restoreTarget, setRestoreTarget] = useState<RestoreTarget | null>(null);
   const [toast, setToast] = useState<{ kind: "ok" | "error"; msg: string; duration?: number } | null>(null);
 
@@ -278,7 +280,7 @@ export default function App() {
   return (
     <>
       {/* inert while another instance holds the lock — the overlay below stays interactive */}
-      <div className="mx-auto flex min-h-dvh max-w-md flex-col bg-bg lg:max-w-[1600px]" inert={!!blocked}>
+      <div className="mx-auto flex min-h-dvh max-w-md flex-col bg-bg lg:max-w-[1280px]" inert={!!blocked}>
         <header className="sticky top-0 z-40 flex h-14 items-center justify-between border-b border-line bg-bg/90 px-4 backdrop-blur lg:px-6">
           <div className="flex items-center gap-2">
             <span className="text-base font-bold">FiMs</span>
@@ -314,6 +316,14 @@ export default function App() {
               aria-label="Cleanup wallet"
             >
               <IconWiper size={20} />
+            </button>
+            <button
+              onClick={() => setDrawer("convert")}
+              className={`hidden lg:${headerBtn}`}
+              aria-label="Convert"
+              title="Convert"
+            >
+              <IconArrowsExchange size={20} />
             </button>
             <button onClick={() => setDrawer("stats")} className={headerBtn} aria-label="Stats" title="Stats">
               <IconChartLine size={20} />
@@ -358,7 +368,7 @@ export default function App() {
             {tab === "convert" && <ConvertTab r={result} />}
           </div>
 
-          <div className="hidden lg:grid lg:grid-cols-5 lg:items-start lg:gap-4">
+          <div className="hidden lg:grid lg:grid-cols-4 lg:items-start lg:gap-4">
             <div className="min-w-0 space-y-3">
               <Overview r={result} />
             </div>
@@ -370,9 +380,6 @@ export default function App() {
             </div>
             <div className="min-w-0">
               <Cards eurToUsd={result.cells["I13"] ?? 0} />
-            </div>
-            <div className="min-w-0 space-y-3">
-              <ConvertTab r={result} />
             </div>
           </div>
         </main>
@@ -431,6 +438,11 @@ export default function App() {
           />
         )}
 
+        {drawer === "convert" && (
+          <Drawer title="Convert" onClose={() => setDrawer(null)}>
+            <ConvertTab r={result} />
+          </Drawer>
+        )}
         {drawer === "stats" && (
           <Drawer title="Stats" onClose={() => setDrawer(null)}>
             <Multiply r={result} />
