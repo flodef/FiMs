@@ -1,4 +1,4 @@
-import { IconChevronDown, IconChevronUp, IconCreditCard, IconExternalLink } from "@tabler/icons-react";
+import { IconArrowLeft, IconChevronDown, IconChevronUp, IconCreditCard, IconExternalLink } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { explorerTxUrl } from "../lib/explorer";
 import { fmtEUR, fmtNum } from "../lib/format";
@@ -78,7 +78,7 @@ function BarChart({
           {lines.map(v => (
             <span
               key={v}
-              className="absolute right-1 -translate-y-1/2 text-[9px] text-muted tabular-nums"
+              className="absolute right-1 translate-y-1/2 text-[9px] text-muted tabular-nums"
               style={{ bottom: `${(v / max) * 100}%` }}
             >
               {fmtNum(v, 0)}
@@ -161,6 +161,24 @@ export function Cards({ eurToUsd }: { eurToUsd: number }) {
   const [data, setData] = useState<CardsResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [month, setMonth] = useState<string>("all");
+  const [highlightDay, setHighlightDay] = useState<number | null>(null);
+  const pick = (key: string) => {
+    if (month === "all") {
+      setHighlightDay(null);
+      setMonth(key);
+    } else {
+      // zoomed: a day bar scrolls the list to that day's txs and highlights them
+      const day = Number(key);
+      setHighlightDay(day);
+      requestAnimationFrame(() => {
+        listRef.current?.querySelector(`[data-day="${day}"]`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+    }
+  };
+  const back = () => {
+    setHighlightDay(null);
+    setMonth("all");
+  };
 
   useEffect(() => {
     let stop = false;
@@ -197,7 +215,7 @@ export function Cards({ eurToUsd }: { eurToUsd: number }) {
       const [y, m] = month.split("-").map(Number);
       const days = new Date(y, m, 0).getDate();
       const out: Bucket[] = Array.from({ length: days }, (_, i) => ({
-        key: `${month}-${i + 1}`,
+        key: String(i + 1),
         label: String(i + 1),
         jupiter: 0,
         nexo: 0,
@@ -257,19 +275,17 @@ export function Cards({ eurToUsd }: { eurToUsd: number }) {
       <Card className="shrink-0">
         <CardTitle
           right={
-            <select
-              value={month}
-              onChange={e => setMonth(e.target.value)}
-              aria-label="Mois"
-              className="rounded-lg border border-line bg-card2 px-2 py-1 text-xs font-semibold outline-none focus:border-accent"
-            >
-              <option value="all">Tous</option>
-              {months.map(k => (
-                <option key={k} value={k}>
-                  {monthLabel(k)}
-                </option>
-              ))}
-            </select>
+            month !== "all" ? (
+              <button
+                onClick={back}
+                aria-label="Retour à tous les mois"
+                title="Tous les mois"
+                className="flex cursor-pointer items-center gap-1 rounded-lg border border-line bg-card2 px-2 py-1 text-xs font-semibold text-muted hover:border-accent hover:text-accent"
+              >
+                <IconArrowLeft size={13} />
+                {monthLabel(month)}
+              </button>
+            ) : undefined
           }
         >
           Consommation mensuelle
@@ -278,12 +294,7 @@ export function Cards({ eurToUsd }: { eurToUsd: number }) {
         {!error && !data && <p className="text-xs text-muted">Chargement…</p>}
         {!error && data && buckets.length > 0 && (
           <>
-            <BarChart
-              buckets={buckets}
-              avg={avg}
-              fmt={fmtEur}
-              onPick={month === "all" ? k => setMonth(k) : undefined}
-            />
+            <BarChart buckets={buckets} avg={avg} fmt={fmtEur} onPick={pick} />
             <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted">
               <span className="flex items-center gap-1">
                 <span className="inline-block h-2 w-2 rounded-sm bg-accent" /> Jupiter
@@ -332,10 +343,13 @@ export function Cards({ eurToUsd }: { eurToUsd: number }) {
           {filtered.map(t => (
             <a
               key={`${t.sig}:${t.mint}:${t.kind}`}
+              data-day={new Date(t.time * 1000).getDate()}
               href={explorerTxUrl(t.sig)}
               target="_blank"
               rel="noreferrer"
-              className="group flex items-center gap-2 py-2"
+              className={`group flex items-center gap-2 rounded px-1 py-2 transition-colors ${
+                month !== "all" && highlightDay === new Date(t.time * 1000).getDate() ? "bg-accent/15" : ""
+              }`}
             >
               <IconCreditCard size={15} className="shrink-0 text-muted" />
               <div className="min-w-0 flex-1">

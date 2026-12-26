@@ -36,6 +36,23 @@ describe("extractCardTxs", () => {
     expect(out[0]).toEqual({ sig: "a", time: 100, card: "jupiter", amount: 42.5, mint: USDT, kind: "topup" });
   });
 
+  test("sub-cent dust spam is ignored — it must not create phantom months", () => {
+    // real-world noise: 0.001$ USDC micro-transfers into the deposit address
+    const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+    const out = extractCardTxs(
+      [
+        tx("dust1", 100, [{ fromUserAccount: "spammer", toUserAccount: CARD, mint: USDC, tokenAmount: 0.001 }]),
+        tx("dust2", 101, [transfer(WALLET, CARD, 0.005)]),
+        tx("real", 102, [transfer(WALLET, CARD, 10)]),
+      ] as never,
+      "jupiter",
+      CARD,
+      WALLET,
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0].sig).toBe("real");
+  });
+
   test("incoming USDC from third parties is cashback, other tokens ignored", () => {
     const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
     const out = extractCardTxs(

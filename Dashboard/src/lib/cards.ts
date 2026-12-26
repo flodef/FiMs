@@ -61,7 +61,8 @@ export function extractCardTxs(
     if (tx.transactionError != null) continue;
     for (const tt of tx.tokenTransfers ?? []) {
       if (tt.toUserAccount !== cardAddr) continue;
-      if (!tt.tokenAmount || tt.tokenAmount <= 0 || !tt.mint) continue;
+      // sub-cent transfers are dust spam (0.001$ "cashback" noise), never real card activity
+      if (!tt.tokenAmount || tt.tokenAmount < 0.01 || !tt.mint) continue;
       const kind = tt.fromUserAccount === sender ? "topup" : tt.mint === USDC_MINT ? "cashback" : null;
       if (!kind) continue;
       out.push({ sig: tx.signature, time: tx.timestamp, card, amount: tt.tokenAmount, mint: tt.mint, kind });
@@ -184,5 +185,6 @@ export async function cardsResult(apiKey: string | null): Promise<CardsResult> {
       { label: SPEND_CARDS[k].label, last4: SPEND_CARDS[k].last4, network: SPEND_CARDS[k].network },
     ]),
   ) as CardsResult["cards"];
-  return { scannedAt: state.scannedAt, txs: state.txs, cards };
+  // dust entries scanned before the extraction filter are masked at read time
+  return { scannedAt: state.scannedAt, txs: state.txs.filter(t => t.amount >= 0.01), cards };
 }
