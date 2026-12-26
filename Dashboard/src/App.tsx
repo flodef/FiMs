@@ -280,7 +280,7 @@ export default function App() {
   return (
     <>
       {/* inert while another instance holds the lock — the overlay below stays interactive */}
-      <div className="mx-auto flex min-h-dvh max-w-md flex-col bg-bg lg:max-w-[1280px]" inert={!!blocked}>
+      <div className="mx-auto flex min-h-dvh max-w-md flex-col bg-bg lg:max-w-none" inert={!!blocked}>
         <header className="sticky top-0 z-40 flex h-14 items-center justify-between border-b border-line bg-bg/90 px-4 backdrop-blur lg:px-6">
           <div className="flex items-center gap-2">
             <span className="text-base font-bold">FiMs</span>
