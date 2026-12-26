@@ -28,6 +28,7 @@ import { PositionSheet } from "./components/PositionSheet";
 import { Multiply } from "./components/Multiply";
 import { Prices } from "./components/Prices";
 import { ConvertTab } from "./components/Convert";
+import { Cards } from "./components/Cards";
 import { Settings } from "./components/Settings";
 import { Login } from "./components/Login";
 import { Drawer, StatusBadge, Toast } from "./components/ui";
@@ -38,7 +39,7 @@ const Switch = lazy(() => import("./components/Switch"));
 const Restore = lazy(() => import("./components/Restore"));
 const Cleanup = lazy(() => import("./components/Cleanup"));
 
-type Tab = "overview" | "positions" | "multiply" | "prices" | "convert";
+type Tab = "overview" | "positions" | "cards" | "prices" | "convert";
 
 const SOURCE_LABELS: Record<SourceName, string> = {
   jupiter: "Jupiter",
@@ -52,7 +53,7 @@ const TABS: { id: Tab; label: string; icon: typeof IconLayoutDashboard }[] = [
   { id: "overview", label: "Overview", icon: IconLayoutDashboard },
   { id: "positions", label: "Positions", icon: IconWallet },
   { id: "prices", label: "Prices", icon: IconCoin },
-  { id: "multiply", label: "Multiply", icon: IconChartLine },
+  { id: "cards", label: "Carte", icon: IconCreditCard },
   { id: "convert", label: "Convert", icon: IconArrowsExchange },
 ];
 
@@ -154,7 +155,7 @@ export default function App() {
     editing: null,
   });
   const [drawer, setDrawer] = useState<
-    "prices" | "convert" | "rebalance" | "topup" | "restore" | "switch" | "cleanup" | null
+    "prices" | "convert" | "rebalance" | "topup" | "restore" | "switch" | "cleanup" | "stats" | null
   >(null);
   const [restoreTarget, setRestoreTarget] = useState<RestoreTarget | null>(null);
   const [toast, setToast] = useState<{ kind: "ok" | "error"; msg: string; duration?: number } | null>(null);
@@ -332,6 +333,10 @@ export default function App() {
             >
               <IconWiper size={20} />
             </button>
+            <button onClick={() => setDrawer("stats")} className={`${headerBtn} px-2`} aria-label="Stats" title="Stats">
+              <IconChartLine size={20} />
+              <span className="text-xs font-semibold">Stats</span>
+            </button>
             <button onClick={() => setSettingsOpen(true)} className={headerBtn} aria-label="Settings">
               <IconSettings size={20} />
             </button>
@@ -367,7 +372,7 @@ export default function App() {
           <div className="lg:hidden">
             {tab === "overview" && <Overview r={result} />}
             {tab === "positions" && <Positions {...positionsProps} />}
-            {tab === "multiply" && <Multiply r={result} />}
+            {tab === "cards" && <Cards />}
             {tab === "prices" && <Prices r={result} />}
             {tab === "convert" && <ConvertTab r={result} />}
           </div>
@@ -379,8 +384,8 @@ export default function App() {
             <div className="min-w-0 space-y-3">
               <Positions {...positionsProps} />
             </div>
-            <div className="min-w-0 space-y-3">
-              <Multiply r={result} />
+            <div className="min-w-0">
+              <Cards />
             </div>
           </div>
         </main>
@@ -439,6 +444,11 @@ export default function App() {
           />
         )}
 
+        {drawer === "stats" && (
+          <Drawer title="Stats" onClose={() => setDrawer(null)}>
+            <Multiply r={result} />
+          </Drawer>
+        )}
         {drawer === "prices" && (
           <Drawer title="Prices (EUR)" onClose={() => setDrawer(null)}>
             <Prices r={result} hideTitle />

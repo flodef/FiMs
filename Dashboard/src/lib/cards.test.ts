@@ -1,0 +1,56 @@
+import { describe, expect, test } from "bun:test";
+import { extractCardTxs, mergeCardTxs } from "./cards";
+
+const WALLET = "58kZBjjtHShTtXFmygr3ZT8VSU4dH28PanRAdouHbToh";
+const CARD = "9eu9NmhU3VRi57oGTyEp1zKZD8ecYrr3jSxA3VxZNvwT";
+const USDT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+
+const tx = (sig: string, time: number, transfers: object[], err?: unknown) => ({
+  signature: sig,
+  timestamp: time,
+  transactionError: err,
+  tokenTransfers: transfers,
+});
+const transfer = (from: string, to: string, amount: number) => ({
+  fromUserAccount: from,
+  toUserAccount: to,
+  mint: USDT,
+  tokenAmount: amount,
+});
+
+describe("extractCardTxs", () => {
+  test("keeps only positive transfers from the user wallet to the card", () => {
+    const out = extractCardTxs(
+      [
+        tx("a", 100, [transfer(WALLET, CARD, 42.5)]), // genuine top-up
+        tx("b", 101, [transfer("GC5Lcashback", CARD, 2.4)]), // rebate noise — not the user
+        tx("c", 102, [transfer(CARD, "DBdspissuer", 99)]), // issuer sweep — outgoing
+        tx("d", 103, [transfer(WALLET, CARD, 0)]), // zero-amount noise
+        tx("e", 104, [transfer(WALLET, CARD, 10)], { err: "failed" }), // failed tx
+      ] as never,
+      "jupiter",
+      CARD,
+      WALLET,
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0]).toEqual({ sig: "a", time: 100, card: "jupiter", amount: 42.5, mint: USDT });
+  });
+});
+
+describe("mergeCardTxs", () => {
+  const base = { sig: "a", time: 100, card: "jupiter" as const, amount: 1, mint: USDT };
+  test("dedupes by sig+card+mint and sorts newest first", () => {
+    const merged = mergeCardTxs([base], [{ ...base, sig: "b", time: 200 }, base]);
+    expect(merged).toHaveLength(2);
+    expect(merged[0].sig).toBe("b");
+    expect(merged[1].sig).toBe("a");
+  });
+  test("same sig on both cards stays distinct", () => {
+    const merged = mergeCardTxs([base], [{ ...base, card: "nexo" as const }]);
+    expect(merged).toHaveLength(2);
+  });
+  test("caps the history", () => {
+    const many = Array.from({ length: 10 }, (_, i) => ({ ...base, sig: `s${i}`, time: i }));
+    expect(mergeCardTxs([], many, 5)).toHaveLength(5);
+  });
+});
