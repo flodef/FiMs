@@ -8,7 +8,7 @@
  * Only outbound transfers from the user's own wallet count as top-ups — the
  * deposit addresses also receive cashback/rebate noise from third parties.
  */
-import { SPEND_CARDS, WALLET, type SpendCard } from "./config.js";
+import { SPEND_CARDS, USD_STABLES, WALLET, type SpendCard } from "./config.js";
 import { scanEnhancedTxs } from "./liquidations/scan.js";
 import { kvRead, kvWriteDurable } from "./storage.js";
 
@@ -19,6 +19,9 @@ export interface CardTx {
   /** token units — top-ups are USD stables, so ≈ USD */
   amount: number;
   mint: string;
+  /** topup = user money loaded on the card; cashback = USDC rebate coming back
+   *  (Jupiter card rewards) — counted against consumption, not as spend */
+  kind: "topup" | "cashback";
 }
 
 interface CardScanState {
@@ -41,7 +44,12 @@ interface TokenTransfer {
   tokenAmount?: number;
 }
 
-/** Extract the user's own top-ups to `cardAddr` from a batch of enhanced txs (pure). */
+const USDC_MINT = USD_STABLES.USDC.mint;
+
+/** Extract card-bound transfers from a batch of enhanced txs (pure):
+ *  - topup: the user's own wallet sends anything into the deposit address
+ *  - cashback: anyone else sends USDC into the deposit address — the Jupiter
+ *    card pays its rewards in USDC straight back onto the card */
 export function extractCardTxs(
   txs: { signature: string; timestamp: number; transactionError?: unknown; tokenTransfers?: TokenTransfer[] }[],
   card: SpendCard,
@@ -52,15 +60,17 @@ export function extractCardTxs(
   for (const tx of txs) {
     if (tx.transactionError != null) continue;
     for (const tt of tx.tokenTransfers ?? []) {
-      if (tt.fromUserAccount !== sender || tt.toUserAccount !== cardAddr) continue;
+      if (tt.toUserAccount !== cardAddr) continue;
       if (!tt.tokenAmount || tt.tokenAmount <= 0 || !tt.mint) continue;
-      out.push({ sig: tx.signature, time: tx.timestamp, card, amount: tt.tokenAmount, mint: tt.mint });
+      const kind = tt.fromUserAccount === sender ? "topup" : tt.mint === USDC_MINT ? "cashback" : null;
+      if (!kind) continue;
+      out.push({ sig: tx.signature, time: tx.timestamp, card, amount: tt.tokenAmount, mint: tt.mint, kind });
     }
   }
   return out;
 }
 
-const txKey = (t: CardTx) => `${t.sig}:${t.card}:${t.mint}`;
+const txKey = (t: CardTx) => `${t.sig}:${t.card}:${t.mint}:${t.kind}`;
 
 /** Merge freshly scanned txs into the persisted history, newest first, capped (pure). */
 export function mergeCardTxs(existing: CardTx[], fresh: CardTx[], cap = MAX_TXS): CardTx[] {
@@ -106,6 +116,51 @@ export async function refreshCardTxs(apiKey: string): Promise<CardScanState> {
   // Neon compute-hours are scarce — skip the durable write when nothing moved.
   if (dirty) await kvWriteDurable(KV_KEY, state);
   return state;
+}
+
+/**
+ * Parse one confirmed tx through the Helius enhanced API and merge any
+ * card-bound transfer it carries into the persisted history. Called after
+ * every confirmed send — a top-up lands in the list instantly instead of
+ * waiting for the next incremental scan. Dedupe makes repeat calls free.
+ */
+export async function recordCardTxsFromSig(sig: string, apiKey: string): Promise<number> {
+  let parsed: unknown;
+  try {
+    const res = await fetch(`https://api.helius.xyz/v0/transactions/?api-key=${apiKey}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ transactions: [sig] }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    parsed = JSON.parse(await res.text());
+  } catch {
+    return 0;
+  }
+  if (!Array.isArray(parsed) || !parsed.length) return 0;
+  const state = await loadState();
+  let added = 0;
+  for (const card of Object.keys(SPEND_CARDS) as SpendCard[]) {
+    const fresh = extractCardTxs(
+      parsed as {
+        signature: string;
+        timestamp: number;
+        transactionError?: unknown;
+        tokenTransfers?: TokenTransfer[];
+      }[],
+      card,
+      SPEND_CARDS[card].address,
+      WALLET,
+    );
+    const merged = mergeCardTxs(state.txs, fresh);
+    added += merged.length - state.txs.length;
+    state.txs = merged;
+  }
+  if (added > 0) {
+    state.scannedAt = Math.floor(Date.now() / 1000);
+    await kvWriteDurable(KV_KEY, state).catch(() => {});
+  }
+  return added;
 }
 
 export interface CardsResult {

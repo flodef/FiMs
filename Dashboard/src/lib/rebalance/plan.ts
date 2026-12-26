@@ -251,6 +251,18 @@ export type PlanStage =
       purpose?: StagePurpose;
     }
   | {
+      type: "rent-recovery";
+      /** withdrawExcessLamports batch — skims the rent-reduction surplus from
+       *  over-funded token accounts. Server re-validates live; no amount is
+       *  ever specified, the token program itself computes the excess */
+      items: { account: string; programId: string }[];
+      /** display only — number of accounts in the batch */
+      count: number;
+      /** display only — recoverable excess, lamports */
+      rentLamports: number;
+      purpose?: StagePurpose;
+    }
+  | {
       type: "close-accounts";
       /** burn+close batch — server re-validates every item live before building */
       items: {

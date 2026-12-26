@@ -1,6 +1,7 @@
 import { IconCreditCard, IconExternalLink } from "@tabler/icons-react";
 import { useEffect, useMemo, useState } from "react";
-import { fmtNum } from "../lib/format";
+import { explorerTxUrl } from "../lib/explorer";
+import { fmtEUR } from "../lib/format";
 import { Card, CardTitle } from "./ui";
 
 interface CardTx {
@@ -9,6 +10,7 @@ interface CardTx {
   card: "jupiter" | "nexo";
   amount: number;
   mint: string;
+  kind: "topup" | "cashback";
 }
 interface CardsResult {
   scannedAt: number;
@@ -17,7 +19,6 @@ interface CardsResult {
   error?: string;
 }
 
-const fmtUsd = (v: number) => `$${fmtNum(v, v >= 100 ? 0 : 2)}`;
 const monthKey = (t: number) => {
   const d = new Date(t * 1000);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
@@ -37,7 +38,7 @@ interface Bucket {
 }
 
 /** Stacked bar chart (divs — no SVG dependency) with a dashed average line. */
-function BarChart({ buckets, avg }: { buckets: Bucket[]; avg: number | null }) {
+function BarChart({ buckets, avg, fmt }: { buckets: Bucket[]; avg: number | null; fmt: (v: number) => string }) {
   const max = Math.max(...buckets.map(b => b.jupiter + b.nexo), avg ?? 0, 1);
   const plotH = 120;
   // sparse x labels: aim for ≤ 8 labels
@@ -45,7 +46,7 @@ function BarChart({ buckets, avg }: { buckets: Bucket[]; avg: number | null }) {
   return (
     <div>
       <div className="relative">
-        <span className="absolute -top-0.5 right-0 text-[9px] text-muted tabular-nums">{fmtUsd(max)}</span>
+        <span className="absolute -top-0.5 right-0 text-[9px] text-muted tabular-nums">{fmt(max)}</span>
         <div className="flex items-end gap-[3px]" style={{ height: plotH }}>
           {buckets.map(b => {
             const total = b.jupiter + b.nexo;
@@ -53,7 +54,7 @@ function BarChart({ buckets, avg }: { buckets: Bucket[]; avg: number | null }) {
               <div
                 key={b.key}
                 className="flex h-full min-w-0 flex-1 flex-col justify-end"
-                title={`${b.label} — ${fmtUsd(total)}`}
+                title={`${b.label} — ${fmt(total)}`}
               >
                 {b.nexo > 0 && (
                   <div className="w-full rounded-t-sm bg-ok/80" style={{ height: `${(b.nexo / max) * 100}%` }} />
@@ -87,7 +88,13 @@ function BarChart({ buckets, avg }: { buckets: Bucket[]; avg: number | null }) {
   );
 }
 
-export function Cards() {
+export function Cards({ eurToUsd }: { eurToUsd: number }) {
+  /** amounts are scanned in USD stables — display converts at the live rate */
+  const toEur = (usd: number) => (eurToUsd > 0 ? usd / eurToUsd : usd);
+  const fmtEur = (usd: number) => `${fmtEUR(toEur(usd))} €`;
+  /** cashback counts against consumption — net spend per tx, in USD */
+  const net = (t: CardTx) => (t.kind === "cashback" ? -t.amount : t.amount);
+  const eurBucket = (b: Bucket): Bucket => ({ ...b, jupiter: toEur(b.jupiter), nexo: toEur(b.nexo) });
   const [data, setData] = useState<CardsResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [month, setMonth] = useState<string>("all");
@@ -134,9 +141,9 @@ export function Cards() {
       }));
       for (const t of filtered) {
         const day = new Date(t.time * 1000).getDate();
-        out[day - 1][t.card] += t.amount;
+        out[day - 1][t.card] += net(t);
       }
-      return { buckets: out, avg: null };
+      return { buckets: out.map(eurBucket), avg: null };
     }
     // monthly buckets over the full range (incl. empty months — real zeros)
     const keys = [...months].sort();
@@ -157,16 +164,17 @@ export function Cards() {
     }
     for (const t of txs) {
       const b = out.find(x => x.key === monthKey(t.time));
-      if (b) b[t.card] += t.amount;
+      if (b) b[t.card] += net(t);
     }
     // global monthly average — exclude the current partial month
     const complete = out.filter(b => b.key !== nowKey);
     const pool = complete.length ? complete : out;
-    const mean = pool.reduce((s, b) => s + b.jupiter + b.nexo, 0) / pool.length;
-    return { buckets: out, avg: mean };
-  }, [txs, filtered, month, months]);
+    const mean = pool.reduce((sum, b) => sum + b.jupiter + b.nexo, 0) / pool.length;
+    return { buckets: out.map(eurBucket), avg: toEur(mean) };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [txs, filtered, month, months, eurToUsd]);
 
-  const monthTotal = filtered.reduce((s, t) => s + t.amount, 0);
+  const monthTotal = filtered.reduce((sum, t) => sum + net(t), 0);
 
   return (
     <div className="flex h-[calc(100dvh-8.75rem)] flex-col gap-3 lg:h-[calc(100dvh-7rem)]">
@@ -194,7 +202,7 @@ export function Cards() {
         {!error && !data && <p className="text-xs text-muted">Chargement…</p>}
         {!error && data && buckets.length > 0 && (
           <>
-            <BarChart buckets={buckets} avg={avg} />
+            <BarChart buckets={buckets} avg={avg} fmt={fmtEur} />
             <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted">
               <span className="flex items-center gap-1">
                 <span className="inline-block h-2 w-2 rounded-sm bg-accent" /> Jupiter
@@ -204,10 +212,11 @@ export function Cards() {
               </span>
               {avg != null && avg > 0 && (
                 <span className="flex items-center gap-1">
-                  <span className="inline-block w-2 border-t border-dashed border-warn" /> moyenne {fmtUsd(avg)}/mois
+                  <span className="inline-block w-2 border-t border-dashed border-warn" /> moyenne {`${fmtEUR(avg)} €`}
+                  /mois
                 </span>
               )}
-              {month !== "all" && <span className="ml-auto font-semibold text-ink">{fmtUsd(monthTotal)}</span>}
+              {month !== "all" && <span className="ml-auto font-semibold text-ink">{fmtEur(monthTotal)}</span>}
             </div>
           </>
         )}
@@ -219,8 +228,8 @@ export function Cards() {
         <div className="-mx-1 min-h-0 flex-1 divide-y divide-line/60 overflow-y-auto px-1">
           {filtered.map(t => (
             <a
-              key={`${t.sig}:${t.mint}`}
-              href={`https://solscan.io/tx/${t.sig}`}
+              key={`${t.sig}:${t.mint}:${t.kind}`}
+              href={explorerTxUrl(t.sig)}
               target="_blank"
               rel="noreferrer"
               className="group flex items-center gap-2 py-2"
@@ -230,12 +239,20 @@ export function Cards() {
                 <div className="text-sm">
                   {data?.cards[t.card]?.label ?? t.card}
                   <span className="ml-1.5 text-[11px] text-muted">•••• {data?.cards[t.card]?.last4 ?? ""}</span>
+                  {t.kind === "cashback" && (
+                    <span className="ml-1.5 rounded bg-ok/15 px-1 py-px text-[10px] font-semibold text-ok">
+                      cashback
+                    </span>
+                  )}
                 </div>
                 <div className="text-[11px] text-muted">
                   {fmtDate(t.time)} · {fmtTime(t.time)}
                 </div>
               </div>
-              <span className="text-sm font-semibold tabular-nums">{fmtUsd(t.amount)}</span>
+              <span className={`text-sm font-semibold tabular-nums ${t.kind === "cashback" ? "text-ok" : ""}`}>
+                {t.kind === "cashback" ? "−" : ""}
+                {fmtEur(t.amount)}
+              </span>
               <IconExternalLink size={13} className="shrink-0 text-muted opacity-0 group-hover:opacity-100" />
             </a>
           ))}

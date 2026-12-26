@@ -33,7 +33,8 @@ const isStage = (s: unknown): s is PlanStage => {
     t === "switch-move" ||
     t === "switch-shift" ||
     t === "switch-repay" ||
-    t === "close-accounts"
+    t === "close-accounts" ||
+    t === "rent-recovery"
   );
 };
 

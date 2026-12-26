@@ -38,12 +38,17 @@ interface ScanItem {
   rentLamports: number;
   programId: string;
 }
+interface ScanRent {
+  accounts: { account: string; programId: string; excessLamports: number }[];
+  totalLamports: number;
+}
 interface Scan {
   items: ScanItem[];
   skipped: { frozen: number; protected: number };
   error: string | null;
   positions?: ScanPosition[];
   targetBalances?: Record<string, number>;
+  rent?: ScanRent;
 }
 
 /** sweep conversions are dust-sized — widest slippage the allow-list permits;
@@ -52,6 +57,9 @@ const SWEEP_SLIPPAGE_BPS = 50;
 /** pre-checked by default under this USD value — bigger balances need an explicit opt-in */
 const PRECHECK_MAX_USD = 20;
 const CLOSE_BATCH = 12;
+const RENT_BATCH = 20;
+/** virtual checkbox key for the rent-recovery row — never collides with an account */
+const RENT_KEY = "__rent__";
 
 const fmtSOL = (lamports: number) => (lamports / 1e9).toFixed(4);
 
@@ -75,11 +83,7 @@ function collateralDest(positions: ScanPosition[] | undefined, key: "JLP" | "Jup
 
 /** repay position for a debt-token target — the most-indebted one of that key
  *  whose live debt IS the target token (repaying USDT debt with USDGO is impossible) */
-function repayDest(
-  positions: ScanPosition[] | undefined,
-  key: "JLP" | "JupSOL",
-  debtMint: string,
-): DepositDest | null {
+function repayDest(positions: ScanPosition[] | undefined, key: "JLP" | "JupSOL", debtMint: string): DepositDest | null {
   const cands = (positions ?? []).filter(p => p.key === key && p.debtMint === debtMint && p.debt > 0);
   if (!cands.length) return null;
   cands.sort((a, b) => b.debt - a.debt);
@@ -90,6 +94,7 @@ const stageDetail = (s: PlanStage) => {
   if (s.type === "swap-mint") return `${s.inSymbol} → ${s.outSymbol}`;
   if (s.type === "close-accounts")
     return `${s.count} account${s.count > 1 ? "s" : ""} · +${fmtSOL(s.rentLamports)} SOL rent`;
+  if (s.type === "rent-recovery") return `${s.count} account${s.count > 1 ? "s" : ""} · +${fmtSOL(s.rentLamports)} SOL`;
   if (s.type === "kamino-deposit") return `≈ ${fmtNum(s.amountUsdg, 2)} USDG`;
   if (s.type === "earn-deposit") return `≈ ${fmtNum(s.amount, 2)} EURC`;
   if (s.type === "lend-collateral" && s.amount > 0) return `+${fmtNum(s.amount, 4)} ${s.key} collateral`;
@@ -133,6 +138,7 @@ function Inner({
         if (it.kind === "empty") pre.add(it.account);
         if (it.kind === "sweep" && (it.usdValue ?? 0) < PRECHECK_MAX_USD) pre.add(it.account);
       }
+      if (s.rent?.accounts.length) pre.add(RENT_KEY);
       setChecked(pre);
     } catch (e: any) {
       setLoadErr(String(e?.message ?? e));
@@ -176,6 +182,23 @@ function Inner({
     if (!scan) return [];
     const stages: PlanStage[] = [];
     const t = RESTORE_TOKENS[target];
+    // rent recovery — accounts selected for closing are excluded: closing
+    // already recovers every lamport, skimming them first would be waste
+    if (checked.has(RENT_KEY) && scan.rent?.accounts.length) {
+      const closing = new Set(
+        scan.items.filter(it => checked.has(it.account) && it.kind !== "sweep").map(it => it.account),
+      );
+      const rentItems = scan.rent.accounts.filter(c => !closing.has(c.account));
+      for (let i = 0; i < rentItems.length; i += RENT_BATCH) {
+        const chunk = rentItems.slice(i, i + RENT_BATCH);
+        stages.push({
+          type: "rent-recovery",
+          items: chunk.map(c => ({ account: c.account, programId: c.programId })),
+          count: chunk.length,
+          rentLamports: chunk.reduce((sum, c) => sum + c.excessLamports, 0),
+        });
+      }
+    }
     for (const it of scan.items) {
       if (!checked.has(it.account)) continue;
       if (it.kind === "sweep" && it.mint !== targetMint) {
@@ -288,10 +311,19 @@ function Inner({
   const sweeps = scan?.items.filter(it => it.kind === "sweep" && it.mint !== targetMint) ?? [];
   const empties = scan?.items.filter(it => it.kind === "empty") ?? [];
   const spams = scan?.items.filter(it => it.kind === "spam") ?? [];
-  const totalRent =
+  // rent row — amounts net of the accounts that will be closed anyway
+  // (their close recovers every lamport, skimming them first would be waste)
+  const rentClosing = new Set(
+    scan?.items.filter(it => checked.has(it.account) && it.kind !== "sweep").map(it => it.account) ?? [],
+  );
+  const rentNetAccounts = scan?.rent?.accounts.filter(c => !rentClosing.has(c.account)) ?? [];
+  const rentNetLamports = rentNetAccounts.reduce((sum, c) => sum + c.excessLamports, 0);
+  const rentVisible = (scan?.rent?.accounts.length ?? 0) > 0;
+  const closeRent =
     scan?.items
       .filter(it => checked.has(it.account) && it.kind !== "sweep")
       .reduce((s2, it) => s2 + it.rentLamports, 0) ?? 0;
+  const totalRent = closeRent + (checked.has(RENT_KEY) ? rentNetLamports : 0);
   const sweepTotal = sweeps.filter(it => checked.has(it.account)).reduce((s2, it) => s2 + (it.usdValue ?? 0), 0);
   const targetBal = scan?.targetBalances?.[target] ?? 0;
   const hasDeposit = !!depositDest && (targetBal > 0 || sweepTotal > 0);
@@ -300,6 +332,8 @@ function Inner({
   const repayKeys = (["JLP", "JupSOL"] as const).filter(k =>
     (scan?.positions ?? []).some(p2 => p2.key === k && p2.debtMint === RESTORE_TOKENS.usdgo.mint && p2.debt > 0),
   );
+
+  const nothingToClean = !!scan && scan.items.length === 0 && !hasDeposit && (scan.rent?.accounts.length ?? 0) === 0;
 
   const walletReady = r.connected && !r.wrongWallet && r.canSign;
   const walletMissing = !r.connected || !!r.wrongWallet;
@@ -370,13 +404,13 @@ function Inner({
         {loading && <p className="text-xs text-muted">Scanning wallet accounts…</p>}
         {loadErr && <p className="text-xs text-danger">{loadErr}</p>}
 
-        {scan && scan.items.length === 0 && !hasDeposit && (
+        {nothingToClean && (
           <p className="flex items-center gap-1.5 text-xs text-ok">
             <IconCheck size={14} /> Wallet is clean — no dust, no empty accounts, no spam.
           </p>
         )}
 
-        {scan && (sweeps.length > 0 || anyTargetBalance) && (
+        {!nothingToClean && scan && (sweeps.length > 0 || anyTargetBalance) && (
           <>
             <div className="mt-2 text-[11px] font-semibold text-muted">Convert dust into</div>
             <div className="mt-1 flex flex-wrap gap-1">
@@ -411,9 +445,7 @@ function Inner({
               </div>
             )}
             {depositDest && (
-              <div className="mt-1.5 text-[11px] text-muted">
-                then {depositLabel(depositDest, target)}
-              </div>
+              <div className="mt-1.5 text-[11px] text-muted">then {depositLabel(depositDest, target)}</div>
             )}
             {!depositDest && scan.positions && (target === "jlp" || target === "jupsol") && (
               <div className="mt-1.5 text-[11px] text-warn">
@@ -432,6 +464,37 @@ function Inner({
                 ))}
               </div>
             )}
+          </>
+        )}
+
+        {scan && rentVisible && (
+          <>
+            <div className="mt-3 flex items-center gap-1 text-[11px] font-semibold text-muted">
+              Solana rent reduction
+              <Tip label="Solana rent decreases over time, but token accounts keep the lamports they were funded with at the older, higher rate. Withdrawal skims only the excess the rent reduction made reclaimable — the tokens themselves are never touched. Accounts being closed below are excluded: closing already recovers everything.">
+                <span className="text-muted">
+                  <IconAlertTriangle size={12} />
+                </span>
+              </Tip>
+            </div>
+            <label
+              className={`mt-1 flex items-center gap-2 rounded-lg bg-card2/60 px-3 py-2 ${locked ? "opacity-60" : "cursor-pointer"}`}
+            >
+              <input
+                type="checkbox"
+                checked={checked.has(RENT_KEY)}
+                disabled={locked}
+                onChange={() => toggle(RENT_KEY)}
+                className="h-3.5 w-3.5 shrink-0 accent-accent"
+              />
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-semibold">Recover excess rent</span>
+                <span className="block text-[11px] text-muted">
+                  {rentNetAccounts.length} account{rentNetAccounts.length > 1 ? "s" : ""} · +{fmtSOL(rentNetLamports)}{" "}
+                  SOL
+                </span>
+              </span>
+            </label>
           </>
         )}
 
@@ -464,7 +527,7 @@ function Inner({
           </>
         )}
 
-        {scan && (scan.skipped.frozen > 0 || scan.skipped.protected > 0) && (
+        {!nothingToClean && scan && (scan.skipped.frozen > 0 || scan.skipped.protected > 0) && (
           <p className="mt-3 text-[10px] text-muted">
             {scan.skipped.protected > 0 &&
               `${scan.skipped.protected} protected position${scan.skipped.protected > 1 ? "s" : ""} left untouched`}

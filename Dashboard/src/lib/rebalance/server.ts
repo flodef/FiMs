@@ -59,7 +59,8 @@ import {
   type RestoreSource,
   type RestoreTarget,
 } from "./plan.js";
-import { buildCloseAccountsTx, cleanupScan } from "./cleanup.js";
+import { buildCloseAccountsTx, buildRentRecoveryTx, cleanupScan } from "./cleanup.js";
+import { recordCardTxsFromSig } from "../cards.js";
 
 const CAP = 1.01;
 const TOPUP_SWAP_CAP = 1.005;
@@ -132,6 +133,9 @@ export async function buildAction(stage: PlanStage): Promise<BuiltTx | BuiltTx[]
   }
   if (stage.type === "close-accounts") {
     return buildCloseAccountsStage(stage);
+  }
+  if (stage.type === "rent-recovery") {
+    return buildRentRecoveryStage(stage);
   }
   if (stage.type === "swap-mint") {
     return buildSwapMintStage(stage);
@@ -601,6 +605,17 @@ async function buildLendRepayStage(stage: PlanStage): Promise<BuiltTx | BuiltTx[
 async function buildCloseAccountsStage(stage: PlanStage): Promise<BuiltTx> {
   if (stage.type !== "close-accounts") throw new HttpError(422, "unsupported stage");
   const built = await buildCloseAccountsTx(stage.items);
+  const simulation = await simulateOrFail(built.txB64);
+  return {
+    tx: built.txB64,
+    size: built.size,
+    simulation,
+  };
+}
+
+async function buildRentRecoveryStage(stage: PlanStage): Promise<BuiltTx> {
+  if (stage.type !== "rent-recovery") throw new HttpError(422, "unsupported stage");
+  const built = await buildRentRecoveryTx(stage.items);
   const simulation = await simulateOrFail(built.txB64);
   return {
     tx: built.txB64,
@@ -1136,9 +1151,25 @@ function validatedSignedTx(txB64: unknown): string {
   return txB64;
 }
 
+/** A confirmed tx may carry a card top-up — parse & record it so the Carte
+ *  tab reflects it instantly (dedupe makes repeat calls free). Never blocks
+ *  the send outcome: a parse hiccup just falls back to the next scan. */
+async function recordCardTxs(outcome: TxOutcome): Promise<void> {
+  if (outcome.status !== "confirmed" && outcome.status !== "finalized") return;
+  const key = process.env.HELIUS_API_KEY;
+  if (!key) return;
+  try {
+    await recordCardTxsFromSig(outcome.signature, key);
+  } catch {
+    /* best-effort — the watermark scan reconciles later */
+  }
+}
+
 export async function sendAction(txB64: unknown): Promise<TxOutcome> {
   try {
-    return await sendTxAndConfirm(validatedSignedTx(txB64));
+    const outcome = await sendTxAndConfirm(validatedSignedTx(txB64));
+    await recordCardTxs(outcome);
+    return outcome;
   } finally {
     // Any executed stage changes on-chain positions — the dashboard cache must
     // not keep serving the pre-run snapshot for the rest of its TTL.
@@ -1149,7 +1180,9 @@ export async function sendAction(txB64: unknown): Promise<TxOutcome> {
 /** Re-check a previously sent signed tx (rebroadcast + poll, no initial send). */
 export async function statusAction(txB64: unknown): Promise<TxOutcome> {
   try {
-    return await statusTxAndConfirm(validatedSignedTx(txB64));
+    const outcome = await statusTxAndConfirm(validatedSignedTx(txB64));
+    await recordCardTxs(outcome);
+    return outcome;
   } finally {
     await invalidateLastGood();
   }

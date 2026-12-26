@@ -58,6 +58,8 @@ export interface WalletTokenAccount {
   state: string;
   lamports: number;
   programId: string;
+  /** account data length in bytes — drives the rent-exempt minimum */
+  space: number;
 }
 
 export type CleanupKind = "sweep" | "empty" | "spam";
@@ -102,6 +104,11 @@ export interface CleanupScan {
   /** wallet balances of the conversion targets, in token units — the deposit
    *  step consolidates pre-existing target dust along with the swept output */
   targetBalances?: Record<string, number>;
+  /** rent-reduction recovery — accounts funded above the CURRENT rent-exempt
+   *  minimum (Solana rent decreases over time; older accounts hold the
+   *  difference). withdrawExcessLamports skims it back without touching the
+   *  tokens themselves — safe for every account by construction */
+  rent?: { accounts: { account: string; programId: string; excessLamports: number }[]; totalLamports: number };
 }
 
 export type MetaLookup = Map<string, { name: string; symbol: string }>;

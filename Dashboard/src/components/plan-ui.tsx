@@ -10,6 +10,7 @@ import {
 } from "@tabler/icons-react";
 import { useEffect, useState } from "react";
 import { fmtSOL } from "../lib/format";
+import { explorerTxUrl } from "../lib/explorer";
 import type { PlanStage } from "../lib/rebalance/plan";
 import { STAGE_LABEL, type SignReadyState, type StageState, type StageStatus } from "./wallet/shared";
 
@@ -205,12 +206,12 @@ export function StageList({
                 {st.error && <div className="mt-0.5 break-words text-danger">{st.error}</div>}
                 {st.sig && st.status === "confirmed" && (
                   <a
-                    href={`https://solscan.io/tx/${st.sig}`}
+                    href={explorerTxUrl(st.sig)}
                     target="_blank"
                     rel="noreferrer"
                     className="mt-0.5 inline-flex items-center gap-1 text-accent"
                   >
-                    <IconLink size={11} /> Solscan
+                    <IconLink size={11} /> Explorer
                   </a>
                 )}
               </div>

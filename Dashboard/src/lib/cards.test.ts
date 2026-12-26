@@ -33,12 +33,28 @@ describe("extractCardTxs", () => {
       WALLET,
     );
     expect(out).toHaveLength(1);
-    expect(out[0]).toEqual({ sig: "a", time: 100, card: "jupiter", amount: 42.5, mint: USDT });
+    expect(out[0]).toEqual({ sig: "a", time: 100, card: "jupiter", amount: 42.5, mint: USDT, kind: "topup" });
+  });
+
+  test("incoming USDC from third parties is cashback, other tokens ignored", () => {
+    const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+    const out = extractCardTxs(
+      [
+        tx("cb", 100, [{ fromUserAccount: "GC5Lrewards", toUserAccount: CARD, mint: USDC, tokenAmount: 2.4 }]),
+        tx("notcb", 101, [{ fromUserAccount: "someone", toUserAccount: CARD, mint: USDT, tokenAmount: 50 }]),
+      ] as never,
+      "jupiter",
+      CARD,
+      WALLET,
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0].kind).toBe("cashback");
+    expect(out[0].sig).toBe("cb");
   });
 });
 
 describe("mergeCardTxs", () => {
-  const base = { sig: "a", time: 100, card: "jupiter" as const, amount: 1, mint: USDT };
+  const base = { sig: "a", time: 100, card: "jupiter" as const, amount: 1, mint: USDT, kind: "topup" as const };
   test("dedupes by sig+card+mint and sorts newest first", () => {
     const merged = mergeCardTxs([base], [{ ...base, sig: "b", time: 200 }, base]);
     expect(merged).toHaveLength(2);

@@ -154,9 +154,7 @@ export default function App() {
     open: false,
     editing: null,
   });
-  const [drawer, setDrawer] = useState<
-    "prices" | "convert" | "rebalance" | "topup" | "restore" | "switch" | "cleanup" | "stats" | null
-  >(null);
+  const [drawer, setDrawer] = useState<"rebalance" | "topup" | "restore" | "switch" | "cleanup" | "stats" | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<RestoreTarget | null>(null);
   const [toast, setToast] = useState<{ kind: "ok" | "error"; msg: string; duration?: number } | null>(null);
 
@@ -280,7 +278,7 @@ export default function App() {
   return (
     <>
       {/* inert while another instance holds the lock — the overlay below stays interactive */}
-      <div className="mx-auto flex min-h-dvh max-w-md flex-col bg-bg lg:max-w-[1400px]" inert={!!blocked}>
+      <div className="mx-auto flex min-h-dvh max-w-md flex-col bg-bg lg:max-w-[1600px]" inert={!!blocked}>
         <header className="sticky top-0 z-40 flex h-14 items-center justify-between border-b border-line bg-bg/90 px-4 backdrop-blur lg:px-6">
           <div className="flex items-center gap-2">
             <span className="text-base font-bold">FiMs</span>
@@ -290,22 +288,6 @@ export default function App() {
             <InfoPopover r={result} sources={inputs.sources} nowMs={now.getTime()} />
           </div>
           <div className="flex items-center gap-1">
-            <button
-              onClick={() => setDrawer("prices")}
-              className="hidden items-center gap-1 rounded-lg p-2 text-muted hover:bg-card2 lg:flex"
-              aria-label="Prices"
-              title="Prices"
-            >
-              <IconCoin size={20} />
-            </button>
-            <button
-              onClick={() => setDrawer("convert")}
-              className="hidden items-center gap-1 rounded-lg p-2 text-muted hover:bg-card2 lg:flex"
-              aria-label="Convert"
-              title="Convert"
-            >
-              <IconArrowsExchange size={20} />
-            </button>
             <button
               onClick={() => setDrawer("rebalance")}
               disabled={!canEditPositions}
@@ -372,20 +354,26 @@ export default function App() {
           <div className="lg:hidden">
             {tab === "overview" && <Overview r={result} />}
             {tab === "positions" && <Positions {...positionsProps} />}
-            {tab === "cards" && <Cards />}
+            {tab === "cards" && <Cards eurToUsd={result.cells["I13"] ?? 0} />}
             {tab === "prices" && <Prices r={result} />}
             {tab === "convert" && <ConvertTab r={result} />}
           </div>
 
-          <div className="hidden lg:grid lg:grid-cols-3 lg:items-start lg:gap-4">
+          <div className="hidden lg:grid lg:grid-cols-5 lg:items-start lg:gap-4">
             <div className="min-w-0 space-y-3">
               <Overview r={result} />
             </div>
             <div className="min-w-0 space-y-3">
               <Positions {...positionsProps} />
             </div>
+            <div className="min-w-0 space-y-3">
+              <Prices r={result} />
+            </div>
             <div className="min-w-0">
-              <Cards />
+              <Cards eurToUsd={result.cells["I13"] ?? 0} />
+            </div>
+            <div className="min-w-0 space-y-3">
+              <ConvertTab r={result} />
             </div>
           </div>
         </main>
@@ -447,16 +435,6 @@ export default function App() {
         {drawer === "stats" && (
           <Drawer title="Stats" onClose={() => setDrawer(null)}>
             <Multiply r={result} />
-          </Drawer>
-        )}
-        {drawer === "prices" && (
-          <Drawer title="Prices (EUR)" onClose={() => setDrawer(null)}>
-            <Prices r={result} hideTitle />
-          </Drawer>
-        )}
-        {drawer === "convert" && (
-          <Drawer title="Convert" onClose={() => setDrawer(null)} wide>
-            <ConvertTab r={result} />
           </Drawer>
         )}
         {drawer === "rebalance" && (

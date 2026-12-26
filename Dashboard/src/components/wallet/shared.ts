@@ -17,6 +17,7 @@ export const STAGE_LABEL: Record<PlanStage["type"], string> = {
   "switch-shift": "Shift collateral",
   "switch-repay": "Repay old debt",
   "close-accounts": "Close accounts",
+  "rent-recovery": "Rent recovery",
 };
 
 export type StageStatus =

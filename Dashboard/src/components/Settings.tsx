@@ -4,6 +4,7 @@ import {
   IconBellOff,
   IconCurrencyBitcoin,
   IconDeviceDesktop,
+  IconExternalLink,
   IconInfoCircle,
   IconLogout,
   IconMoon,
@@ -19,6 +20,7 @@ import { LTV_TARGETS } from "../lib/config";
 import { LTV_ABSOLUTE_MAX, LTV_RECOMMENDED_MAX } from "../lib/ltv-targets";
 import { currentSubscription, pushSupported, sendTestPush, subscribePush, unsubscribePush } from "../lib/push";
 import { setSlippageBps, slippageBps, SLIPPAGE_CHOICES } from "../lib/slippage";
+import { EXPLORERS, explorerPref, setExplorerPref, type ExplorerId } from "../lib/explorer";
 import { setTheme, themePref, type ThemePref } from "../lib/theme";
 import pkg from "../../package.json";
 
@@ -84,6 +86,7 @@ export function Settings({
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [pref, setPref] = useState<ThemePref>(themePref());
   const [slip, setSlip] = useState<number>(slippageBps());
+  const [explorer, setExplorer] = useState<ExplorerId>(explorerPref());
   const [ocXbtc, setOcXbtc] = useState(String(offchain?.xBTC ?? DEFAULT_OFFCHAIN.xBTC));
   const [ocZec, setOcZec] = useState(String(offchain?.ZEC ?? DEFAULT_OFFCHAIN.ZEC));
   const [ocMsg, setOcMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -275,6 +278,33 @@ export function Settings({
 
         <div className="py-3">
           <div className="flex items-center gap-3 text-sm">
+            <IconExternalLink size={18} className="text-muted" />
+            <span className="flex items-center gap-1">
+              Explorer
+              <InfoTip text="Where transaction links open — Solscan, Orb or the Solana Explorer." />
+            </span>
+            <span className="flex-1" />
+            <select
+              value={explorer}
+              onChange={e => {
+                const v = e.target.value as ExplorerId;
+                setExplorerPref(v);
+                setExplorer(v);
+              }}
+              aria-label="Explorer"
+              className="rounded-lg border border-line bg-card2 px-2 py-1.5 text-xs font-medium text-ink outline-none focus:border-accent"
+            >
+              {EXPLORERS.map(x => (
+                <option key={x.id} value={x.id}>
+                  {x.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="py-3">
+          <div className="flex items-center gap-3 text-sm">
             <IconPercentage size={18} className="text-muted" />
             <span className="flex items-center gap-1">
               LTV targets
@@ -314,8 +344,8 @@ export function Settings({
           </div>
           {ltvExceeds.length > 0 && (
             <p className="mt-1.5 pl-8 text-[11px] leading-snug text-warn">
-              ⚠ {ltvExceeds.join(" + ")} beyond the recommended ceiling — a worst-case 24h crash can liquidate
-              before you react. Your risk, explicitly.
+              ⚠ {ltvExceeds.join(" + ")} beyond the recommended ceiling — a worst-case 24h crash can liquidate before
+              you react. Your risk, explicitly.
             </p>
           )}
           {ltvMsg && <p className={`mt-1 pl-8 text-[11px] ${ltvMsg.ok ? "text-ok" : "text-danger"}`}>{ltvMsg.text}</p>}

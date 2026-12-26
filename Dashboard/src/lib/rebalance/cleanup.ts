@@ -23,9 +23,9 @@ import {
 import {
   ComputeBudgetProgram,
   PublicKey,
+  TransactionInstruction,
   TransactionMessage,
   VersionedTransaction,
-  type TransactionInstruction,
 } from "@solana/web3.js";
 import {
   ACTIVE_MINTS,
@@ -66,6 +66,7 @@ async function fetchAllTokenAccounts(): Promise<WalletTokenAccount[]> {
         state: String(info.state),
         lamports: a.account.lamports,
         programId: programId.toBase58(),
+        space: Number((a.account.data as { space?: number }).space ?? 165),
       });
     }
   }
@@ -147,6 +148,30 @@ export async function cleanupScan(): Promise<CleanupScan> {
   const rank = { sweep: 0, empty: 1, spam: 2 } as const;
   items.sort((x, y) => rank[x.kind] - rank[y.kind] || (y.usdValue ?? 0) - (x.usdValue ?? 0));
 
+  // rent-reduction recovery — every over-funded account is a candidate, no
+  // matter the mint or contents: withdrawExcessLamports only skims lamports
+  // the rent reduction made excess, the token program computes it itself.
+  // Frozen accounts stay out (edge case, not worth the risk assessment)
+  let rent: CleanupScan["rent"];
+  try {
+    const connection = rpc();
+    const sizes = [...new Set(accounts.map(a => a.space))];
+    const minBySize = new Map<number, number>();
+    for (const size of sizes) minBySize.set(size, await connection.getMinimumBalanceForRentExemption(size));
+    const RENT_MIN_EXCESS = 100_000; // ~1.5¢ — below this the tx fee share eats the gain
+    const cands = accounts
+      .filter(a => a.state !== "frozen")
+      .map(a => ({
+        account: a.account,
+        programId: a.programId,
+        excessLamports: a.lamports - (minBySize.get(a.space) ?? 0),
+      }))
+      .filter(c => c.excessLamports >= RENT_MIN_EXCESS);
+    if (cands.length) rent = { accounts: cands, totalLamports: cands.reduce((sum, c) => sum + c.excessLamports, 0) };
+  } catch {
+    rent = undefined; // rent scan is best-effort — never breaks the cleanup scan
+  }
+
   // deposit destinations — best-effort: positions/balances enrich the cleanup
   // with the consolidation step, but a fetch failure must not break the scan
   let positions: CleanupPosition[] | undefined;
@@ -171,7 +196,14 @@ export async function cleanupScan(): Promise<CleanupScan> {
     targetBalances[k] = accounts.filter(a => a.mint === t.mint).reduce((sum, a) => sum + a.amount, 0);
   }
 
-  return { items, skipped: { frozen: pre.frozen, protected: pre.protectedCount }, error: null, positions, targetBalances };
+  return {
+    items,
+    skipped: { frozen: pre.frozen, protected: pre.protectedCount },
+    error: null,
+    positions,
+    targetBalances,
+    rent,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -279,4 +311,94 @@ export async function buildCloseAccountsTx(inputs: CloseItemInput[]): Promise<{
   const tx = new VersionedTransaction(msg);
   const raw = tx.serialize();
   return { txB64: Buffer.from(raw).toString("base64"), size: raw.length, closed, rentLamports };
+}
+
+// ---------------------------------------------------------------------------
+// rent-recovery build — withdrawExcessLamports, validated live per account
+// ---------------------------------------------------------------------------
+
+export interface RentRecoveryInput {
+  account: string;
+  programId: string;
+}
+
+/** spl-token / token-2022 WithdrawExcessLamports — single-byte discriminator
+ *  0x26, keys: source (writable), destination (writable), owner (signer).
+ *  No amount parameter exists: the program itself computes and releases only
+ *  the excess over the current rent-exempt minimum, which makes the operation
+ *  safe by construction — tokens are untouchable through it. */
+const WITHDRAW_EXCESS_LAMPORTS_DISC = 0x26;
+
+/**
+ * Build one rent-recovery transaction. Every account is re-read live:
+ * still exists, wallet-owned, initialized, owned by the claimed token
+ * program, and still holding a meaningful excess over the CURRENT minimum
+ * (an account already skimmed since the scan is silently skipped — the
+ * recoverable amount shrinks, never grows).
+ */
+export async function buildRentRecoveryTx(inputs: RentRecoveryInput[]): Promise<{
+  txB64: string;
+  size: number;
+  count: number;
+  rentLamports: number;
+}> {
+  if (!inputs.length) throw new Error("rent-recovery: no items");
+  if (inputs.length > 25) throw new Error("rent-recovery: too many items in one tx");
+  const connection = rpc();
+
+  const pubs = inputs.map(i => new PublicKey(i.account));
+  const lives = await connection.getMultipleParsedAccounts(pubs, { commitment: "confirmed" });
+
+  const ixs: TransactionInstruction[] = [];
+  let count = 0;
+  let rentLamports = 0;
+  const minBySize = new Map<number, number>();
+  const minRent = async (size: number) => {
+    let v = minBySize.get(size);
+    if (v == null) {
+      v = await connection.getMinimumBalanceForRentExemption(size);
+      minBySize.set(size, v);
+    }
+    return v;
+  };
+
+  for (let i = 0; i < inputs.length; i++) {
+    const input = inputs[i];
+    const accountInfo = lives.value[i];
+    if (!accountInfo) continue;
+    const programId = (accountInfo as { owner: PublicKey }).owner;
+    if (!CLOSE_PROGRAMS.has(programId.toBase58())) continue;
+    if (programId.toBase58() !== input.programId) continue;
+    const parsed = (accountInfo.data as { parsed?: { info?: any } }).parsed?.info;
+    if (!parsed) continue;
+    if (parsed.owner !== WALLET_PUB.toBase58()) continue;
+    const space = Number((accountInfo.data as { space?: number }).space ?? 165);
+    const excess = accountInfo.lamports - (await minRent(space));
+    if (excess < 50_000) continue; // already recovered or dust — not worth an ix
+    ixs.push(
+      new TransactionInstruction({
+        programId,
+        keys: [
+          { pubkey: pubs[i], isSigner: false, isWritable: true },
+          { pubkey: WALLET_PUB, isSigner: false, isWritable: true },
+          { pubkey: WALLET_PUB, isSigner: true, isWritable: false },
+        ],
+        data: Buffer.from([WITHDRAW_EXCESS_LAMPORTS_DISC]),
+      }),
+    );
+    count++;
+    rentLamports += excess;
+  }
+
+  if (!count) throw new Error("rent-recovery: nothing recoverable left (already skimmed?)");
+
+  const { blockhash } = await connection.getLatestBlockhash("confirmed");
+  const msg = new TransactionMessage({
+    payerKey: WALLET_PUB,
+    recentBlockhash: blockhash,
+    instructions: [ComputeBudgetProgram.setComputeUnitLimit({ units: 300_000 }), ...ixs],
+  }).compileToV0Message([]);
+  const tx = new VersionedTransaction(msg);
+  const raw = tx.serialize();
+  return { txB64: Buffer.from(raw).toString("base64"), size: raw.length, count, rentLamports };
 }

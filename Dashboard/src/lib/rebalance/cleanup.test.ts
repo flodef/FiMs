@@ -11,6 +11,7 @@ const acct = (over: Partial<WalletTokenAccount>): WalletTokenAccount => ({
   state: "initialized",
   lamports: 2_039_280,
   programId: SPL,
+  space: 165,
   ...over,
 });
 
