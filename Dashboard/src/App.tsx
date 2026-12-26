@@ -315,9 +315,8 @@ export default function App() {
             >
               <IconWiper size={20} />
             </button>
-            <button onClick={() => setDrawer("stats")} className={`${headerBtn} px-2`} aria-label="Stats" title="Stats">
+            <button onClick={() => setDrawer("stats")} className={headerBtn} aria-label="Stats" title="Stats">
               <IconChartLine size={20} />
-              <span className="text-xs font-semibold">Stats</span>
             </button>
             <button onClick={() => setSettingsOpen(true)} className={headerBtn} aria-label="Settings">
               <IconSettings size={20} />

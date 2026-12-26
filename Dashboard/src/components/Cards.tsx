@@ -1,7 +1,7 @@
-import { IconCreditCard, IconExternalLink } from "@tabler/icons-react";
-import { useEffect, useMemo, useState } from "react";
+import { IconChevronDown, IconChevronUp, IconCreditCard, IconExternalLink } from "@tabler/icons-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { explorerTxUrl } from "../lib/explorer";
-import { fmtEUR } from "../lib/format";
+import { fmtEUR, fmtNum } from "../lib/format";
 import { Card, CardTitle } from "./ui";
 
 interface CardTx {
@@ -19,6 +19,9 @@ interface CardsResult {
   error?: string;
 }
 
+/** consumption counts from 2026 on — earlier card history is noise */
+const HISTORY_START = new Date(2026, 0, 1).getTime() / 1000;
+
 const monthKey = (t: number) => {
   const d = new Date(t * 1000);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
@@ -29,6 +32,16 @@ const monthLabel = (key: string) => {
 };
 const fmtDate = (t: number) => new Date(t * 1000).toLocaleDateString("fr-FR", { day: "numeric", month: "short" });
 const fmtTime = (t: number) => new Date(t * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+/** current month key — computed once at load, stable for the session */
+const NOW_KEY = monthKey(Math.floor(Date.now() / 1000));
+
+/** round 1/2/5-ladder step targeting ~3 gridlines for a chart max */
+const niceStep = (max: number): number => {
+  const raw = max / 3;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const norm = raw / mag;
+  return (norm >= 5 ? 5 : norm >= 2 ? 2 : 1) * mag;
+};
 
 interface Bucket {
   key: string;
@@ -37,50 +50,100 @@ interface Bucket {
   nexo: number;
 }
 
-/** Stacked bar chart (divs — no SVG dependency) with a dashed average line. */
-function BarChart({ buckets, avg, fmt }: { buckets: Bucket[]; avg: number | null; fmt: (v: number) => string }) {
+/** Stacked bar chart (divs — no SVG dependency) with gridlines + dashed average. */
+function BarChart({
+  buckets,
+  avg,
+  fmt,
+  onPick,
+}: {
+  buckets: Bucket[];
+  avg: number | null;
+  fmt: (v: number) => string;
+  onPick?: (key: string) => void;
+}) {
   const max = Math.max(...buckets.map(b => b.jupiter + b.nexo), avg ?? 0, 1);
   const plotH = 120;
+  const step = niceStep(max);
+  const lines: number[] = [];
+  for (let v = step; v <= max; v += step) lines.push(v);
   // sparse x labels: aim for ≤ 8 labels
-  const step = Math.max(1, Math.ceil(buckets.length / 8));
+  const labelStep = Math.max(1, Math.ceil(buckets.length / 8));
+  const labelW = 34;
   return (
     <div>
-      <div className="relative">
-        <span className="absolute -top-0.5 right-0 text-[9px] text-muted tabular-nums">{fmt(max)}</span>
-        <div className="flex items-end gap-[3px]" style={{ height: plotH }}>
-          {buckets.map(b => {
-            const total = b.jupiter + b.nexo;
-            return (
-              <div
-                key={b.key}
-                className="flex h-full min-w-0 flex-1 flex-col justify-end"
-                title={`${b.label} — ${fmt(total)}`}
-              >
-                {b.nexo > 0 && (
-                  <div className="w-full rounded-t-sm bg-ok/80" style={{ height: `${(b.nexo / max) * 100}%` }} />
-                )}
-                {b.jupiter > 0 && (
-                  <div
-                    className={`w-full bg-accent ${b.nexo > 0 ? "" : "rounded-t-sm"}`}
-                    style={{ height: `${(b.jupiter / max) * 100}%` }}
-                  />
-                )}
-                {total === 0 && <div className="h-px w-full bg-line" />}
-              </div>
-            );
-          })}
+      <div className="flex">
+        {/* y axis gutter — labels aligned on the gridlines */}
+        <div className="relative shrink-0" style={{ width: labelW, height: plotH }}>
+          {lines.map(v => (
+            <span
+              key={v}
+              className="absolute right-1 -translate-y-1/2 text-[9px] text-muted tabular-nums"
+              style={{ bottom: `${(v / max) * 100}%` }}
+            >
+              {fmtNum(v, 0)}
+            </span>
+          ))}
         </div>
-        {avg != null && avg > 0 && (
-          <div
-            className="pointer-events-none absolute left-0 right-0 border-t border-dashed border-warn"
-            style={{ bottom: `${(avg / max) * 100}%` }}
-          />
-        )}
+        <div className="relative min-w-0 flex-1" style={{ height: plotH }}>
+          {/* gridlines behind the bars */}
+          {lines.map(v => (
+            <div
+              key={v}
+              className="pointer-events-none absolute left-0 right-0 border-t border-line/50"
+              style={{ bottom: `${(v / max) * 100}%` }}
+            />
+          ))}
+          <div className="absolute inset-0 flex items-end gap-[3px]">
+            {buckets.map(b => {
+              const total = b.jupiter + b.nexo;
+              const body = (
+                <>
+                  {b.nexo > 0 && (
+                    <div className="w-full rounded-t-sm bg-ok/80" style={{ height: `${(b.nexo / max) * 100}%` }} />
+                  )}
+                  {b.jupiter > 0 && (
+                    <div
+                      className={`w-full bg-accent ${b.nexo > 0 ? "" : "rounded-t-sm"}`}
+                      style={{ height: `${(b.jupiter / max) * 100}%` }}
+                    />
+                  )}
+                  {total === 0 && <div className="h-px w-full bg-line" />}
+                </>
+              );
+              return onPick ? (
+                <button
+                  key={b.key}
+                  onClick={() => onPick(b.key)}
+                  className="flex h-full min-w-0 flex-1 cursor-pointer flex-col justify-end rounded-t-sm hover:opacity-75"
+                  title={`${b.label} — ${fmt(total)}`}
+                  aria-label={`${b.label} — ${fmt(total)}`}
+                >
+                  {body}
+                </button>
+              ) : (
+                <div
+                  key={b.key}
+                  className="flex h-full min-w-0 flex-1 flex-col justify-end"
+                  title={`${b.label} — ${fmt(total)}`}
+                >
+                  {body}
+                </div>
+              );
+            })}
+          </div>
+          {avg != null && avg > 0 && (
+            <div
+              className="pointer-events-none absolute left-0 right-0 border-t border-dashed border-warn"
+              style={{ bottom: `${(avg / max) * 100}%` }}
+            />
+          )}
+        </div>
       </div>
-      <div className="mt-1 flex gap-[3px]">
+      <div className="mt-1 flex gap-[3px]" style={{ paddingLeft: labelW }}>
         {buckets.map((b, i) => (
           <div key={b.key} className="min-w-0 flex-1 overflow-visible text-center text-[9px] text-muted">
-            {i % step === 0 ? b.label : ""}
+            {i % labelStep === 0 ? b.label : ""}
           </div>
         ))}
       </div>
@@ -118,7 +181,7 @@ export function Cards({ eurToUsd }: { eurToUsd: number }) {
     };
   }, []);
 
-  const txs = useMemo(() => data?.txs ?? [], [data]);
+  const txs = useMemo(() => (data?.txs ?? []).filter(t => t.time >= HISTORY_START), [data]);
 
   const months = useMemo(() => {
     const keys = [...new Set(txs.map(t => monthKey(t.time)))].sort().reverse();
@@ -145,29 +208,22 @@ export function Cards({ eurToUsd }: { eurToUsd: number }) {
       }
       return { buckets: out.map(eurBucket), avg: null };
     }
-    // monthly buckets over the full range (incl. empty months — real zeros)
-    const keys = [...months].sort();
-    const nowKey = monthKey(Math.floor(Date.now() / 1000));
-    const first = keys[0];
-    const out: Bucket[] = [];
-    const cursor = new Date(Number(first.split("-")[0]), Number(first.split("-")[1]) - 1, 1);
-    for (;;) {
-      const k = monthKey(Math.floor(cursor.getTime() / 1000));
-      out.push({
+    // monthly buckets — active months only, empty months are simply absent
+    const out: Bucket[] = [...months].sort().map(k => {
+      const [y, m] = k.split("-").map(Number);
+      return {
         key: k,
-        label: cursor.toLocaleDateString("fr-FR", { month: "short" }),
+        label: new Date(y, m - 1, 1).toLocaleDateString("fr-FR", { month: "short" }),
         jupiter: 0,
         nexo: 0,
-      });
-      if (k >= nowKey) break;
-      cursor.setMonth(cursor.getMonth() + 1);
-    }
+      };
+    });
     for (const t of txs) {
       const b = out.find(x => x.key === monthKey(t.time));
       if (b) b[t.card] += net(t);
     }
-    // global monthly average — exclude the current partial month
-    const complete = out.filter(b => b.key !== nowKey);
+    // global monthly average over active months — exclude the current partial month
+    const complete = out.filter(b => b.key !== NOW_KEY);
     const pool = complete.length ? complete : out;
     const mean = pool.reduce((sum, b) => sum + b.jupiter + b.nexo, 0) / pool.length;
     return { buckets: out.map(eurBucket), avg: toEur(mean) };
@@ -175,6 +231,26 @@ export function Cards({ eurToUsd }: { eurToUsd: number }) {
   }, [txs, filtered, month, months, eurToUsd]);
 
   const monthTotal = filtered.reduce((sum, t) => sum + net(t), 0);
+
+  // ---- scroll chevrons (same pattern as the Tradiz product/tx lists) ----
+  const listRef = useRef<HTMLDivElement>(null);
+  const [canUp, setCanUp] = useState(false);
+  const [canDown, setCanDown] = useState(false);
+  const updateScroll = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    setCanUp(el.scrollTop > 4);
+    setCanDown(el.scrollTop < el.scrollHeight - el.clientHeight - 4);
+  }, []);
+  useEffect(() => {
+    updateScroll();
+  }, [filtered, data, updateScroll]);
+  const scrollList = (dir: "up" | "down") => {
+    const el = listRef.current;
+    if (!el) return;
+    const page = el.clientHeight * 0.9;
+    el.scrollTo({ top: el.scrollTop + (dir === "down" ? page : -page), behavior: "smooth" });
+  };
 
   return (
     <div className="flex h-[calc(100dvh-8.75rem)] flex-col gap-3 lg:h-[calc(100dvh-7rem)]">
@@ -202,7 +278,12 @@ export function Cards({ eurToUsd }: { eurToUsd: number }) {
         {!error && !data && <p className="text-xs text-muted">Chargement…</p>}
         {!error && data && buckets.length > 0 && (
           <>
-            <BarChart buckets={buckets} avg={avg} fmt={fmtEur} />
+            <BarChart
+              buckets={buckets}
+              avg={avg}
+              fmt={fmtEur}
+              onPick={month === "all" ? k => setMonth(k) : undefined}
+            />
             <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted">
               <span className="flex items-center gap-1">
                 <span className="inline-block h-2 w-2 rounded-sm bg-accent" /> Jupiter
@@ -223,9 +304,31 @@ export function Cards({ eurToUsd }: { eurToUsd: number }) {
         {!error && data && !buckets.length && <p className="text-xs text-muted">Aucune transaction trouvée.</p>}
       </Card>
 
-      <Card className="flex min-h-0 flex-1 flex-col">
+      <Card className="relative flex min-h-0 flex-1 flex-col">
         <CardTitle>{month === "all" ? "Transactions" : `Transactions — ${monthLabel(month)}`}</CardTitle>
-        <div className="-mx-1 min-h-0 flex-1 divide-y divide-line/60 overflow-y-auto px-1">
+        {canUp && (
+          <button
+            onClick={() => scrollList("up")}
+            className="absolute right-3 top-9 z-10 rounded-full border border-line bg-card2/90 p-0.5 text-muted shadow hover:text-accent"
+            aria-label="Scroll up"
+          >
+            <IconChevronUp size={15} />
+          </button>
+        )}
+        {canDown && (
+          <button
+            onClick={() => scrollList("down")}
+            className="absolute bottom-2 right-3 z-10 rounded-full border border-line bg-card2/90 p-0.5 text-muted shadow hover:text-accent"
+            aria-label="Scroll down"
+          >
+            <IconChevronDown size={15} />
+          </button>
+        )}
+        <div
+          ref={listRef}
+          onScroll={updateScroll}
+          className="-mx-1 min-h-0 flex-1 divide-y divide-line/60 overflow-y-auto px-1"
+        >
           {filtered.map(t => (
             <a
               key={`${t.sig}:${t.mint}:${t.kind}`}
